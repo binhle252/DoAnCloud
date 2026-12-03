@@ -1,0 +1,1 @@
+{"name":"cloud-ride","version":"1.0.0","private":true,"scripts":{"start":"node start.js","test":"node --test"},"engines":{"node":">=18"}}

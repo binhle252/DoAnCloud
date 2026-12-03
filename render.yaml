@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: cloudride-demo
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start

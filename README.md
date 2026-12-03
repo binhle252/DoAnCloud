@@ -1,0 +1,64 @@
+# CloudRide — đồ án Cloud Computing
+
+Ứng dụng web đặt xe minh họa kiến trúc microservices. Người dùng chọn điểm đón và điểm đến trên bản đồ, xem giá, đặt xe, xem vị trí tài xế và chọn thanh toán tiền mặt hoặc thanh toán trực tuyến **giả lập**. Không phát sinh giao dịch tiền thật.
+
+## Kiến trúc
+
+```mermaid
+flowchart LR
+  Browser --> Gateway
+  Gateway --> User[User Service]
+  Gateway --> Ride[Ride Service]
+  Gateway --> Driver[Driver Service]
+  Ride --> User
+  Ride --> Driver
+  Ride --> Payment[Payment Service]
+  User --> UD[(User data)]
+  Ride --> RD[(Ride data)]
+  Driver --> DD[(Driver data)]
+  Payment --> PD[(Payment data)]
+```
+
+Mỗi service là một tiến trình HTTP độc lập và có tệp dữ liệu riêng. Trong Docker Compose, các service chạy trong container riêng với volume riêng; gateway là cổng truy cập duy nhất. Ride Service gọi User, Driver và Payment qua HTTP. Đây là bản demo học tập, chưa có đăng nhập, bảo mật API, hàng đợi, phân tán giao dịch hay khả năng chịu lỗi cho môi trường sản xuất.
+
+Tài xế là dữ liệu mẫu, vị trí tĩnh chứ không phải GPS thời gian thực. Giá = 12.000đ + 7.000đ/km, làm tròn lên 1.000đ; khoảng cách ước tính bằng 1,25 lần đường chim bay, tối thiểu 0,5 km, không phải chỉ đường thực tế. Dữ liệu thanh toán là giả lập; tiền mặt được đánh dấu trả sau.
+
+## Chạy trên máy
+
+Cài Node.js 18 trở lên, mở terminal trong thư mục này và chạy:
+
+```bash
+npm start
+```
+
+Truy cập http://localhost:3000. Cần kết nối Internet để tải thư viện bản đồ và bản đồ OpenStreetMap. Dừng bằng Ctrl+C. Dữ liệu lưu trong thư mục `data/`. Để chạy các kiểm tra: `npm test`.
+
+## Chạy bằng Docker
+
+Cài và khởi động Docker Desktop, sau đó chạy:
+
+```bash
+docker compose up --build
+```
+
+Truy cập http://localhost:3000. Dữ liệu được lưu trong Docker volumes. `docker compose down` dừng các container và giữ lại volumes.
+
+## Triển khai miễn phí trên Render
+
+1. Tạo một repository GitHub **riêng cho thư mục đồ án này** và đẩy mã nguồn lên đó. Không đưa thư mục dữ liệu cá nhân hoặc `.env` lên GitHub.
+2. Đăng nhập Render, chọn **New → Blueprint**, kết nối repository và chọn cấu hình `render.yaml` trong repository. Kiểm tra gói Free và chi phí hiển thị trước khi tạo.
+3. Sau khi deploy xong, mở URL Render cung cấp. Với cấu hình này, bốn service và gateway chạy dưới dạng tiến trình riêng trong một web service; Docker Compose là cấu hình trình diễn các container riêng.
+
+Gói Free của Render có thể ngủ sau khi không có truy cập và lần mở tiếp theo sẽ chậm. Hệ thống tệp của instance không bền vững: dữ liệu demo có thể bị mất khi khởi động lại, triển khai lại hoặc dừng/ngủ. Không lưu dữ liệu quan trọng. Xem [tài liệu Render](https://render.com/docs/free) để kiểm tra giới hạn hiện hành. Muốn dữ liệu bền vững và triển khai các container riêng trên cloud, dùng một máy ảo đủ điều kiện Always Free và Docker Compose, hoặc thêm cơ sở dữ liệu bên ngoài; việc đó cần tài khoản cloud và cấu hình tương ứng.
+
+## API chính
+
+| Phương thức | Đường dẫn qua gateway | Mục đích |
+|---|---|---|
+| POST | `/api/users` | Tạo người dùng demo, body `{ "name": "An" }` |
+| GET | `/api/drivers` | Danh sách tài xế mẫu |
+| POST | `/api/quote` | Ước tính giá với `pickup`, `destination` là `{lat,lng}` |
+| POST | `/api/rides` | Đặt xe với `userId`, `pickup`, `destination`, `method` (`cash` hoặc `demo`) |
+| GET | `/api/rides/:id` | Xem chuyến xe và tài xế |
+
+Mỗi service còn cung cấp `/health` trong mạng nội bộ. Không công khai trực tiếp Payment Service trong gateway.

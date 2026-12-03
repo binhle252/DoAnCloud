@@ -1,0 +1,33 @@
+services:
+  user:
+    build: .
+    command: node service.js user
+    environment: { PORT: 3001, DATA_DIR: /data }
+    volumes: ["user_data:/data"]
+  driver:
+    build: .
+    command: node service.js driver
+    environment: { PORT: 3002, DATA_DIR: /data }
+    volumes: ["driver_data:/data"]
+  payment:
+    build: .
+    command: node service.js payment
+    environment: { PORT: 3003, DATA_DIR: /data }
+    volumes: ["payment_data:/data"]
+  ride:
+    build: .
+    command: node service.js ride
+    environment: { PORT: 3004, DATA_DIR: /data, USER_URL: 'http://user:3001', DRIVER_URL: 'http://driver:3002', PAYMENT_URL: 'http://payment:3003' }
+    volumes: ["ride_data:/data"]
+    depends_on: [user, driver, payment]
+  gateway:
+    build: .
+    command: node gateway.js
+    ports: ["3000:3000"]
+    environment: { PORT: 3000, USER_URL: 'http://user:3001', DRIVER_URL: 'http://driver:3002', PAYMENT_URL: 'http://payment:3003', RIDE_URL: 'http://ride:3004' }
+    depends_on: [user, driver, payment, ride]
+volumes:
+  user_data:
+  driver_data:
+  payment_data:
+  ride_data:
