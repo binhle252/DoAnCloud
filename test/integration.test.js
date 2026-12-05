@@ -17,8 +17,8 @@ async function request(baseUrl, pathname, body, method) {
   return [res.status, text ? JSON.parse(text) : {}];
 }
 
-function stopProcessTree(child) {
-  if (!child || child.killed) return;
+async function stopProcessTree(child) {
+  if (!child || child.exitCode !== null || child.killed) return;
   if (process.platform === 'win32') {
     try {
       execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
@@ -27,7 +27,14 @@ function stopProcessTree(child) {
       // fallback below
     }
   }
-  child.kill('SIGTERM');
+  await new Promise(resolve => {
+    const timer = setTimeout(resolve, 2000);
+    child.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    child.kill('SIGTERM');
+  });
 }
 
 async function waitForReady(baseUrl, expectedStatus = 200) {
@@ -84,8 +91,8 @@ describe('CloudRide backend & integration tests', () => {
     assert.ok(ready, 'Gateway và 4 service phải sẵn sàng');
   });
 
-  after(() => {
-    stopProcessTree(child);
+  after(async () => {
+    await stopProcessTree(child);
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -320,6 +327,7 @@ describe('CloudRide persistence & fault isolation', () => {
   test('dữ liệu user và ride được lưu bền vững sau khi khởi động lại hệ thống', async () => {
     const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudride-persist-'));
     const persistUrl = 'http://localhost:3195';
+    const secondUrl = 'http://localhost:3230';
     let first = spawnStack(persistDir, 3195);
     let second;
 
@@ -334,24 +342,24 @@ describe('CloudRide persistence & fault isolation', () => {
       });
       assert.equal(rideStatus, 200);
 
-      stopProcessTree(first);
+      await stopProcessTree(first);
       first = null;
 
-      second = spawnStack(persistDir, 3195);
-      assert.ok(await waitForApiHealth(persistUrl));
+      second = spawnStack(persistDir, 3230);
+      assert.ok(await waitForApiHealth(secondUrl));
 
-      const [userAfterStatus, userAfter] = await request(persistUrl, `/api/users/${user.id}`);
+      const [userAfterStatus, userAfter] = await request(secondUrl, `/api/users/${user.id}`);
       assert.equal(userAfterStatus, 200);
       assert.equal(userAfter.name, 'Lan');
 
-      const [rideAfterStatus, rideAfter] = await request(persistUrl, `/api/rides/${ride.id}`);
+      const [rideAfterStatus, rideAfter] = await request(secondUrl, `/api/rides/${ride.id}`);
       assert.equal(rideAfterStatus, 200);
       assert.equal(rideAfter.id, ride.id);
       assert.equal(rideAfter.payment.status, 'paid');
       assert.equal(rideAfter.driver.id, ride.driver.id);
     } finally {
-      stopProcessTree(first);
-      stopProcessTree(second);
+      await stopProcessTree(first);
+      await stopProcessTree(second);
       fs.rmSync(persistDir, { recursive: true, force: true });
     }
   });
@@ -402,7 +410,7 @@ describe('CloudRide persistence & fault isolation', () => {
       assert.equal(listStatus, 200);
       assert.equal(rides.length, 0);
     } finally {
-      for (const p of procs) stopProcessTree(p);
+      for (const p of procs) await stopProcessTree(p);
       fs.rmSync(faultDir, { recursive: true, force: true });
     }
   });
@@ -423,7 +431,7 @@ describe('CloudRide Heroku boot & internal token security', () => {
       assert.equal(status, 200);
       assert.deepEqual(body, { service: 'user', status: 'ok', storage: 'json' });
     } finally {
-      stopProcessTree(userProc);
+      await stopProcessTree(userProc);
       fs.rmSync(bootDir, { recursive: true, force: true });
     }
 
@@ -480,7 +488,7 @@ describe('CloudRide Heroku boot & internal token security', () => {
       assert.equal(rideStatus, 200);
       assert.equal(ride.payment.status, 'paid');
     } finally {
-      stopProcessTree(proc);
+      await stopProcessTree(proc);
       fs.rmSync(secDir, { recursive: true, force: true });
     }
   });
