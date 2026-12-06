@@ -28,6 +28,7 @@ Tài xế là dữ liệu mẫu, vị trí tĩnh chứ không phải GPS thời 
 Cài Node.js 18 trở lên, mở terminal trong thư mục này và chạy:
 
 ```bash
+npm install
 npm start
 ```
 
@@ -43,6 +44,28 @@ docker compose up --build
 
 Truy cập http://localhost:3000. Dữ liệu được lưu trong Docker volumes. `docker compose down` dừng các container và giữ lại volumes.
 
+## Chạy bằng Kubernetes (Docker Desktop)
+
+Bật **Kubernetes** trong Docker Desktop, build image cục bộ và áp dụng các manifest trong thư mục `k8s/` (gồm `ConfigMap`, `Deployment`, `ClusterIP`, `NodePort`):
+
+```powershell
+docker build -t cloudride:local .
+kubectl apply -f k8s/
+kubectl get pods
+```
+
+Truy cập `http://localhost:30080`. Để thử cơ chế tự phục hồi (*self-healing*): `kubectl delete pod -l app=payment` rồi xem `kubectl get pods`. Dọn dẹp bằng `kubectl delete -f k8s/`.
+
+## Triển khai 5 microservice lên Heroku + Neon PostgreSQL
+
+Dự án hỗ trợ tách thành 5 app Heroku độc lập thông qua `Procfile` (`web: node boot.js`) và biến môi trường `SERVICE` (`user`, `driver`, `payment`, `ride`, `gateway`):
+
+- Đặt `DATABASE_URL` cho từng service để tự động lưu dữ liệu vào **PostgreSQL** (ví dụ 4 database riêng trên Neon Free) thay cho tệp JSON trong `data/`.
+- Đặt `INTERNAL_TOKEN` giống nhau trên `payment` và `ride` để khóa truy cập trực tiếp từ bên ngoài vào Payment Service.
+- Đặt `USER_URL`, `DRIVER_URL`, `PAYMENT_URL`, `RIDE_URL` trỏ tới các app tương ứng (không có dấu `/` cuối).
+
+Xem hướng dẫn lệnh chi tiết cho Docker Compose, Heroku, Neon và nội dung báo cáo tại [Hướng dẫn triển khai & báo cáo (Phần 3)](docs/deploy-report.md).
+
 ## Triển khai miễn phí trên Render
 
 1. Tạo một repository GitHub **riêng cho thư mục đồ án này** và đẩy mã nguồn lên đó. Không đưa thư mục dữ liệu cá nhân hoặc `.env` lên GitHub.
@@ -55,10 +78,20 @@ Gói Free của Render có thể ngủ sau khi không có truy cập và lần m
 
 | Phương thức | Đường dẫn qua gateway | Mục đích |
 |---|---|---|
+| GET | `/api/health` | Kiểm tra Gateway và trạng thái 4 service (`user`, `driver`, `payment`, `ride`) |
 | POST | `/api/users` | Tạo người dùng demo, body `{ "name": "An" }` |
+| GET | `/api/users/:id` | Xem thông tin người dùng |
 | GET | `/api/drivers` | Danh sách tài xế mẫu |
+| GET | `/api/drivers/:id` | Xem thông tin một tài xế |
 | POST | `/api/quote` | Ước tính giá với `pickup`, `destination` là `{lat,lng}` |
 | POST | `/api/rides` | Đặt xe với `userId`, `pickup`, `destination`, `method` (`cash` hoặc `demo`) |
+| GET | `/api/rides` | Danh sách chuyến xe đã đặt (hỗ trợ `?userId=...`) |
 | GET | `/api/rides/:id` | Xem chuyến xe và tài xế |
 
-Mỗi service còn cung cấp `/health` trong mạng nội bộ. Không công khai trực tiếp Payment Service trong gateway.
+Gateway cung cấp `/health`, mỗi service cũng cung cấp `/health` trong mạng nội bộ. Không công khai trực tiếp Payment Service trong gateway.
+
+## Tài liệu chi tiết cho báo cáo
+
+- [Hướng dẫn sử dụng giao diện (Phần 1)](docs/frontend-guide.md)
+- [Bảng API & sơ đồ trình tự đặt xe (Phần 2)](docs/backend-api.md)
+- [Hướng dẫn triển khai Docker, Heroku + Neon & báo cáo (Phần 3)](docs/deploy-report.md)
