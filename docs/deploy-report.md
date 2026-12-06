@@ -114,10 +114,10 @@ heroku config:set SERVICE=driver DATABASE_URL="<NEON_DRIVER_DB_URL>" -a n22dccn0
 heroku config:set SERVICE=payment DATABASE_URL="<NEON_PAYMENT_DB_URL>" INTERNAL_TOKEN="cloudride-secret-2026" -a n22dccn070-cloudride-payment
 
 # 2. Cấu hình cho ride (trỏ tới 3 service trên, không có dấu / cuối)
-heroku config:set SERVICE=ride DATABASE_URL="<NEON_RIDE_DB_URL>" INTERNAL_TOKEN="cloudride-secret-2026" USER_URL="https://n22dccn070-cloudride-user.herokuapp.com" DRIVER_URL="https://n22dccn070-cloudride-driver.herokuapp.com" PAYMENT_URL="https://n22dccn070-cloudride-payment.herokuapp.com" -a n22dccn070-cloudride-ride
+heroku config:set SERVICE=ride DATABASE_URL="<NEON_RIDE_DB_URL>" INTERNAL_TOKEN="cloudride-secret-2026" USER_URL="https://n22dccn070-cloudride-user-061470b70e33.herokuapp.com" DRIVER_URL="https://n22dccn070-cloudride-driver-849efd94f8ce.herokuapp.com" PAYMENT_URL="https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com" -a n22dccn070-cloudride-ride
 
 # 3. Cấu hình cho gateway (trỏ tới cả 4 service)
-heroku config:set SERVICE=gateway USER_URL="https://n22dccn070-cloudride-user.herokuapp.com" DRIVER_URL="https://n22dccn070-cloudride-driver.herokuapp.com" PAYMENT_URL="https://n22dccn070-cloudride-payment.herokuapp.com" RIDE_URL="https://n22dccn070-cloudride-ride.herokuapp.com" -a n22dccn070-cloudride-gateway
+heroku config:set SERVICE=gateway USER_URL="https://n22dccn070-cloudride-user-061470b70e33.herokuapp.com" DRIVER_URL="https://n22dccn070-cloudride-driver-849efd94f8ce.herokuapp.com" PAYMENT_URL="https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com" RIDE_URL="https://n22dccn070-cloudride-ride-1b1aea4d76a5.herokuapp.com" -a n22dccn070-cloudride-gateway
 ```
 
 ### Bước 3.3. Gắn git remote và deploy theo thứ tự `user, driver, payment -> ride -> gateway`
@@ -142,20 +142,20 @@ git push heroku-gateway main
 
 ```powershell
 # Kiểm tra /health từng app
-curl.exe https://n22dccn070-cloudride-user.herokuapp.com/health
-curl.exe https://n22dccn070-cloudride-driver.herokuapp.com/health
-curl.exe https://n22dccn070-cloudride-payment.herokuapp.com/health
-curl.exe https://n22dccn070-cloudride-ride.herokuapp.com/health
+curl.exe https://n22dccn070-cloudride-user-061470b70e33.herokuapp.com/health
+curl.exe https://n22dccn070-cloudride-driver-849efd94f8ce.herokuapp.com/health
+curl.exe https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com/health
+curl.exe https://n22dccn070-cloudride-ride-1b1aea4d76a5.herokuapp.com/health
 
 # Kiểm tra Gateway tổng hợp: status=ok, 4/4 services ok, storage=postgres
-curl.exe https://n22dccn070-cloudride-gateway.herokuapp.com/api/health
+curl.exe https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com/api/health
 
 # Chứng minh Payment bị chặn truy cập trực tiếp (403 vì thiếu INTERNAL_TOKEN)
-curl.exe -i -X POST https://n22dccn070-cloudride-payment.herokuapp.com/payments -H "Content-Type: application/json" -d "{\"rideId\":\"r1\",\"amount\":16000,\"method\":\"demo\"}"
+curl.exe --% -i -X POST https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com/payments -H "Content-Type: application/json" -d "{\"rideId\":\"r1\",\"amount\":16000,\"method\":\"demo\"}"
 
 # Thử tắt riêng payment trên Cloud -> Gateway báo 503 degraded, sau đó bật lại
 heroku ps:scale web=0 -a n22dccn070-cloudride-payment
-curl.exe -i https://n22dccn070-cloudride-gateway.herokuapp.com/api/health
+curl.exe -i https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com/api/health
 heroku ps:scale web=1 -a n22dccn070-cloudride-payment
 
 # Xem log live lúc đặt xe trên trình duyệt
@@ -177,7 +177,7 @@ foreach ($a in $apps) { heroku ps -a $a }
 ```powershell
 $apps = "n22dccn070-cloudride-user","n22dccn070-cloudride-driver","n22dccn070-cloudride-payment","n22dccn070-cloudride-ride","n22dccn070-cloudride-gateway"
 foreach ($a in $apps) { heroku ps:scale web=1 -a $a }
-curl.exe https://n22dccn070-cloudride-gateway.herokuapp.com/api/health
+curl.exe https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com/api/health
 ```
 
 ---
@@ -203,7 +203,45 @@ curl.exe https://n22dccn070-cloudride-gateway.herokuapp.com/api/health
 | Docker Compose clone sạch | `docker compose up --build -d` & `docker compose ps` | 5/5 container `healthy`, chỉ `gateway` mở `:3000` | *(chèn ảnh)* |
 | Docker cô lập lỗi `payment` | `docker compose stop payment` + đặt xe | `/api/health` trả `503 degraded`, đặt xe báo lỗi rõ | *(chèn ảnh)* |
 | Docker bền vững dữ liệu | `docker compose down` → `up -d` → `GET /api/rides` | Dữ liệu chuyến đi trước đó vẫn còn | *(chèn ảnh)* |
-| Cloud Heroku + Neon | `GET https://n22dccn070-cloudride-gateway.herokuapp.com/api/health` | `200 OK`, `4/4 ok`, `storage: "postgres"` | *(chèn ảnh + URL)* |
-| Chặn gọi thẳng `payment` | `POST https://n22dccn070-cloudride-payment.herokuapp.com/payments` | `403 Truy cập bị từ chối` | *(chèn ảnh)* |
+| Cloud Heroku + Neon | `GET https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com/api/health` | `200 OK`, `4/4 ok`, `storage: "postgres"` | *(chèn ảnh + URL)* |
+| Chặn gọi thẳng `payment` | `POST https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com/payments` | `403 Truy cập bị từ chối` | *(chèn ảnh)* |
 | Đặt xe `cash` & `demo` trên Cloud | Mở web Heroku trên máy tính & điện thoại | Đặt thành công cả 2 phương thức, log ở `heroku logs --tail` | *(chèn ảnh)* |
-| CI GitHub Actions | Push lên `main` trên GitHub | Job `test` (11/11) và `docker-build` xanh | *(chèn ảnh)* |
+| CI GitHub Actions | Push / PR vào `main` trên GitHub | Job `test` (11/11) và `docker-build` xanh | *(chèn ảnh)* |
+| Kubernetes (`k8s/`) | `kubectl apply -f k8s/` & `kubectl get pods / svc` | 5 Pod `Running`, NodePort `:30080` chạy đặt xe bình thường | *(chèn ảnh)* |
+| Kubernetes Self-healing | `kubectl delete pod -l app=payment` | Deployment tự tạo lại Pod `payment` mới ở trạng thái `Running` | *(chèn ảnh)* |
+
+---
+
+## 5. Triển khai & Demo Self-healing trên Kubernetes (`k8s/`, Lab 5–6)
+
+### 5.1. Ý nghĩa 4 đối tượng Kubernetes sử dụng (nội dung giải thích khi vấn đáp)
+- **ConfigMap (`cloudride-config` trong [k8s/01-configmap.yaml](../k8s/01-configmap.yaml)):** Tách cấu hình `USER_URL`, `DRIVER_URL`, `PAYMENT_URL`, `RIDE_URL`, `DATA_DIR` ra khỏi Docker image; khi đổi cấu hình không cần build lại image.
+- **Deployment (`user`, `driver`, `payment`, `ride`, `gateway`):** Duy trì số lượng Pod mong muốn (`replicas: 1`, trạng thái mong muốn *desired state*). Khi một Pod gặp sự cố hoặc bị xóa, Deployment tự động tạo Pod mới thay thế (**self-healing**) và kiểm tra sức khỏe qua `readinessProbe` / `livenessProbe` tại `/health`.
+- **Service `ClusterIP` (`user-service`, `driver-service`, `payment-service`, `ride-service`):** Mở cổng nội bộ trong cluster thông qua `selector: app=...`, giữ kín các microservice backend (đặc biệt là `payment-service`).
+- **Service `NodePort` (`gateway-service`):** Chỉ công khai duy nhất API Gateway ra ngoài qua cổng `30080` (`http://localhost:30080`).
+
+### 5.2. Các bước chạy & chụp bằng chứng trên Docker Desktop Kubernetes
+
+1. Mở **Docker Desktop** → chọn mục **Kubernetes** ở thanh trái → tích **Enable Kubernetes** → bấm **Apply & Restart** (đợi đèn Kubernetes chuyển xanh).
+2. Build image cục bộ và triển khai toàn bộ manifest:
+   ```powershell
+   docker build -t cloudride:local .
+   kubectl apply -f k8s/
+   kubectl get pods -o wide
+   kubectl get svc
+   kubectl describe configmap cloudride-config
+   ```
+3. Kiểm tra hệ thống qua NodePort `:30080`:
+   ```powershell
+   curl.exe http://localhost:30080/api/health
+   ```
+   *(Hoặc mở `http://localhost:30080` trên trình duyệt và chụp màn hình.)*
+4. **Demo Self-healing (Lab 5):** Xóa thử Pod `payment` và xem Kubernetes tự động dựng lại Pod mới thay thế:
+   ```powershell
+   kubectl delete pod -l app=payment
+   kubectl get pods
+   ```
+5. Dọn dẹp sau khi chụp ảnh xong:
+   ```powershell
+   kubectl delete -f k8s/
+   ```

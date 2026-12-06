@@ -44,6 +44,18 @@ docker compose up --build
 
 Truy cập http://localhost:3000. Dữ liệu được lưu trong Docker volumes. `docker compose down` dừng các container và giữ lại volumes.
 
+## Chạy bằng Kubernetes (Docker Desktop)
+
+Bật **Kubernetes** trong Docker Desktop, build image cục bộ và áp dụng các manifest trong thư mục `k8s/` (gồm `ConfigMap`, `Deployment`, `ClusterIP`, `NodePort`):
+
+```powershell
+docker build -t cloudride:local .
+kubectl apply -f k8s/
+kubectl get pods
+```
+
+Truy cập `http://localhost:30080`. Để thử cơ chế tự phục hồi (*self-healing*): `kubectl delete pod -l app=payment` rồi xem `kubectl get pods`. Dọn dẹp bằng `kubectl delete -f k8s/`.
+
 ## Triển khai 5 microservice lên Heroku + Neon PostgreSQL
 
 Dự án hỗ trợ tách thành 5 app Heroku độc lập thông qua `Procfile` (`web: node boot.js`) và biến môi trường `SERVICE` (`user`, `driver`, `payment`, `ride`, `gateway`):
