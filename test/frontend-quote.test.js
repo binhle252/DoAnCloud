@@ -1,0 +1,1656 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const publicDir = path.join(__dirname, '..', 'public');
+const html = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8');
+const script = fs.readFileSync(path.join(publicDir, 'app.js'), 'utf8');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function setup({ respectAbort = true, storage = new Map(), persistent = new Map(), mapAvailable = true } = {}) {
+  const createElement = () => ({
+    ownText: '', value: '', disabled: false, hidden: true,
+    get textContent() { return this.ownText + this.children.map(child => typeof child === 'string' ? child : child.textContent).join(''); },
+    set textContent(value) { this.ownText = String(value); this.children = []; },
+    attributes: {}, listeners: {}, children: [], classList: { toggle() {} },
+    setAttribute(key, value) { this.attributes[key] = value; },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    addEventListener(event, handler) { this.listeners[event] = handler; },
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.ownText = ''; this.children = children; },
+    focus() { this.listeners.focus?.(); }
+  });
+  const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)]
+    .map(match => [match[1], createElement()]));
+  const get = id => {
+    assert.ok(elements.has(id), `HTML contains #${id}`);
+    return elements.get(id);
+  };
+  get('method').value = 'cash';
+  const pending = [];
+  const reverseRequests = [];
+  const healthRequests = [];
+  const timers = new Map();
+  let clock = 0;
+  let nextTimer = 0;
+  const locations = [];
+  const mapCalls = { bounds: [], views: [], removed: [] };
+  const markers = [];
+  const layer = () => ({
+    addTo() { return this; },
+    bindPopup(content) { this.popup = content; return this; },
+    bindTooltip(content) { this.tooltip = content; return this; },
+    setPopupContent(content) { this.popup = content; return this; },
+    setTooltipContent(content) { this.tooltip = content; return this; }
+  });
+  let mapClick;
+  const map = {
+    setView(...args) { mapCalls.views.push(args); return this; },
+    removeLayer(item) { mapCalls.removed.push(item); },
+    fitBounds(points) { mapCalls.bounds.push(JSON.parse(JSON.stringify(points))); },
+    on(event, handler) { if (event === 'click') mapClick = handler; }
+  };
+  const context = vm.createContext({
+    document: { getElementById: get, createElement, createTextNode: text => text },
+    L: mapAvailable ? { map: () => map, tileLayer: layer,
+      circleMarker: () => { const marker = layer(); markers.push(marker); return marker; }, polyline: layer } : undefined,
+    Intl, AbortController, URLSearchParams, Date: class extends Date { static now() { return clock; } },
+    localStorage: { getItem: key => persistent.get(key) ?? null, setItem: (key, value) => persistent.set(key, value), removeItem: key => persistent.delete(key) },
+    sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+    setTimeout: (fn, delay) => {
+      const id = ++nextTimer;
+      timers.set(id, { fn, at: clock + delay });
+      return id;
+    },
+    clearTimeout: id => timers.delete(id),
+    navigator: { geolocation: {
+      getCurrentPosition(success, error, options) { locations.push({ success, error, options }); }
+    } },
+    fetch: (url, options) => new Promise((resolve, reject) => {
+      const signal = options.signal;
+      const requests = url === '/api/health' ? healthRequests : url.startsWith('/api/places/reverse?') ? reverseRequests : pending;
+      requests.push({ url, body: options.body ? JSON.parse(options.body) : undefined, signal, reject,
+        reply: (data, status = 200) => resolve({ ok: status < 400, status, json: async () => data }),
+        invalidJson: (status = 200) => resolve({ ok: status < 400, status, json: async () => { throw SyntaxError('Unexpected token <'); } }) });
+      if (respectAbort && signal) {
+        if (signal.aborted) reject(signal.reason);
+        else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }
+    })
+  });
+  vm.runInContext(script, context);
+  return {
+    get, pending, reverseRequests, healthRequests, markers, locations, mapCalls,
+    async advance(ms) {
+      const end = clock + ms;
+      while (true) {
+        const next = [...timers].filter(([, timer]) => timer.at <= end)
+          .sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next) break;
+        clock = next[1].at;
+        timers.delete(next[0]);
+        next[1].fn();
+        await flush();
+      }
+      clock = end;
+      await flush();
+    },
+    key(key, kind = 'destination') {
+      let prevented = false;
+      get(kind + 'Search').listeners.keydown({ key, preventDefault() { prevented = true; } });
+      return prevented;
+    },
+    name(value) { get('name').value = value; get('name').listeners.input(); },
+    searchText(value, kind = 'destination') { get(kind + 'Search').value = value; get(kind + 'Search').listeners.input(); },
+    search(kind = 'destination') { return get(kind + 'SearchForm').onsubmit({ preventDefault() {} }); },
+    point(lat = 10.79, lng = 106.71) { mapClick({ latlng: { lat, lng } }); },
+    selectTrip() { this.point(10.7769, 106.7009); this.point(); }
+  };
+}
+
+test('booking requires a name, both points and a successful quote', async () => {
+  const ui = setup();
+  assert.equal(ui.get('book').disabled, true);
+  ui.point(10.7769, 106.7009);
+  assert.equal(ui.pending.length, 0);
+  assert.equal(ui.get('book').disabled, true);
+  ui.point();
+  assert.equal(ui.pending.length, 1);
+  assert.equal(ui.get('fareEstimate').attributes['aria-busy'], 'true');
+  ui.pending[0].reply({ fare: 28000, distanceKm: 2.2 });
+  await flush();
+  assert.equal(ui.get('book').disabled, true);
+  ui.name('Khôi');
+  assert.equal(ui.get('book').disabled, false);
+  ui.name('   ');
+  assert.equal(ui.get('book').disabled, true);
+});
+
+test('changing a point clears the old quote and blocks booking until the new quote', async () => {
+  const ui = setup();
+  ui.name('Khôi');
+  ui.selectTrip();
+  ui.pending[0].reply({ fare: 28000, distanceKm: 2.2 });
+  await flush();
+  assert.equal(ui.get('fare').textContent, '28.000 ₫');
+  ui.point(10.81, 106.72);
+  assert.equal(ui.get('fare').textContent, '— ₫');
+  assert.equal(ui.get('distance').textContent, '— km');
+  assert.equal(ui.get('book').disabled, true);
+  assert.match(ui.get('quoteStatus').textContent, /Đang tính giá/);
+  await ui.get('book').onclick();
+  assert.equal(ui.pending.length, 2, 'no user or booking request while quote is pending');
+  ui.pending[1].reply({ fare: 35000, distanceKm: 3.1 });
+  await flush();
+  assert.equal(ui.get('fare').textContent, '35.000 ₫');
+  assert.equal(ui.get('book').disabled, false);
+  assert.equal(ui.get('fareEstimate').attributes['aria-busy'], 'false');
+});
+
+test('quote failure stays blocked and selecting a point allows recovery', async () => {
+  const ui = setup();
+  ui.name('Khôi');
+  ui.selectTrip();
+  ui.pending[0].reply({ error: 'Dịch vụ đang bận' }, 502);
+  await flush();
+  assert.equal(ui.get('book').disabled, true);
+  assert.equal(ui.get('fare').textContent, '— ₫');
+  assert.equal(ui.get('message').textContent, '');
+  assert.match(ui.get('quoteStatus').textContent, /Dịch vụ tính giá tạm thời gián đoạn/);
+  assert.equal(ui.get('retryQuote').hidden, false);
+  ui.point();
+  assert.equal(ui.get('message').textContent, '');
+  ui.pending[1].reply({ fare: 28000, distanceKm: 2.2 });
+  await flush();
+  assert.equal(ui.get('book').disabled, false);
+});
+
+test('an obsolete quote response or error cannot change the latest quote state', async () => {
+  for (const oldResult of ['success', 'error']) {
+    // Model a response that has already reached the client and cannot be cancelled.
+    const ui = setup({ respectAbort: false });
+    ui.name('Khôi');
+    ui.selectTrip();
+    ui.point(10.82, 106.74);
+    ui.pending[1].reply({ fare: 42000, distanceKm: 4.2 });
+    await flush();
+    if (oldResult === 'success') ui.pending[0].reply({ fare: 28000, distanceKm: 2.2 });
+    else ui.pending[0].reject(Error('Old request failed'));
+    await flush();
+    assert.equal(ui.get('fare').textContent, '42.000 ₫');
+    assert.equal(ui.get('message').textContent, '');
+    assert.equal(ui.get('book').disabled, false);
+  }
+});
+
+test('invalid quote data never enables booking', async () => {
+  for (const data of [null, {}, { fare: -1, distanceKm: 2 },
+    { fare: '28000', distanceKm: 2 }, { fare: 28000, distanceKm: -1 }]) {
+    const ui = setup();
+    ui.name('Khôi');
+    ui.selectTrip();
+    ui.pending[0].reply(data);
+    await flush();
+    assert.equal(ui.get('book').disabled, true);
+    assert.equal(ui.get('fare').textContent, '— ₫');
+    assert.match(ui.get('quoteStatus').textContent, /báo giá không hợp lệ/);
+  }
+});
+
+test('booking locks trip controls and ignores map changes and duplicate confirmation', async () => {
+  const ui = setup();
+  ui.name('Khôi');
+  ui.selectTrip();
+  ui.pending[0].reply({ fare: 28000, distanceKm: 2.2 });
+  await flush();
+  const booking = ui.get('book').onclick();
+  assert.equal(ui.pending[1].url, '/api/users');
+  assert.notEqual(ui.pending[1].signal, ui.pending[0].signal, 'quote cancellation is not shared with booking');
+  assert.equal(ui.pending[1].signal.aborted, false);
+  for (const id of ['name', 'method', 'choosePickup', 'chooseDestination', 'locate', 'book', 'pickupSearch', 'searchPickup', 'destinationSearch', 'searchDestination']) {
+    assert.equal(ui.get(id).disabled, true, `${id} is locked during booking`);
+  }
+  assert.equal(ui.get('bookingForm').attributes['aria-busy'], 'true');
+  const pickupLabel = ui.get('pickupLabel').textContent;
+  const destinationLabel = ui.get('destinationLabel').textContent;
+  ui.get('choosePickup').onclick();
+  ui.point(10.82, 106.74);
+  ui.get('locate').onclick();
+  assert.equal(ui.get('pickupLabel').textContent, pickupLabel);
+  assert.equal(ui.get('destinationLabel').textContent, destinationLabel);
+  assert.equal(ui.locations.length, 0);
+  assert.equal(ui.get('book').disabled, true);
+  await ui.get('book').onclick();
+  assert.equal(ui.pending.length, 2, 'neither map changes nor duplicate confirmation send requests');
+  ui.pending[1].reject(Error('Booking failed'));
+  await booking;
+  assert.equal(ui.get('book').disabled, false);
+});
+
+async function readyTrip(ui, method = 'cash') {
+  ui.name('Khôi');
+  ui.get('method').value = method;
+  ui.selectTrip();
+  ui.pending[0].reply({ fare: 28000, distanceKm: 2.2 });
+  await flush();
+}
+
+function rideResult(method = 'cash') {
+  return {
+    id: 'ride-12345678', fare: 28000, distanceKm: 2.2, status: 'driver_assigned',
+    driver: { id: 'd1', name: 'Tài xế mẫu', vehicle: 'Honda', plate: '59-A1', lat: 10.78, lng: 106.69 },
+    payment: { method, status: method === 'cash' ? 'pay_on_arrival' : 'paid' }
+  };
+}
+
+test('cash and demo bookings send the confirmed selection and render the same trip', async () => {
+  for (const method of ['cash', 'demo']) {
+    const ui = setup();
+    await readyTrip(ui, method);
+    const booking = ui.get('book').onclick();
+    assert.deepEqual(ui.pending[1].body, { name: 'Khôi' });
+    // Even an external change to disabled DOM controls cannot change the submitted trip.
+    ui.get('method').value = method === 'cash' ? 'demo' : 'cash';
+    ui.name('Changed name');
+    ui.get('choosePickup').onclick();
+    ui.point(11, 107);
+    ui.pending[1].reply({ id: 'u1' });
+    await flush();
+    assert.deepEqual(ui.pending[2].body, {
+      userId: 'u1', pickup: { lat: 10.7769, lng: 106.7009 },
+      destination: { lat: 10.79, lng: 106.71 }, method
+    });
+    for (const id of ['name', 'method', 'choosePickup', 'chooseDestination', 'locate', 'book']) {
+      assert.equal(ui.get(id).disabled, true, `${id} stays locked until the ride returns`);
+    }
+    ui.pending[2].reply(rideResult(method));
+    await booking;
+    assert.equal(ui.get('ride').hidden, false);
+    assert.deepEqual(ui.mapCalls.bounds[0], [
+      [10.7769, 106.7009], [10.79, 106.71], [10.78, 106.69]
+    ]);
+    assert.match(ui.get('ridePaymentStatus').textContent, method === 'cash' ? /Chưa thanh toán/ : /Đã thanh toán giả lập/);
+    for (const id of ['name', 'method', 'choosePickup', 'chooseDestination', 'locate']) {
+      assert.equal(ui.get(id).disabled, false, `${id} is available after success`);
+    }
+    assert.equal(ui.get('bookingForm').attributes['aria-busy'], 'false');
+    assert.equal(ui.get('book').textContent, 'Chuyến đã được đặt');
+    assert.equal(ui.get('book').disabled, true);
+  }
+});
+
+test('controls are restored after either user creation or ride creation fails', async () => {
+  for (const stage of ['users', 'rides']) {
+    const ui = setup();
+    await readyTrip(ui);
+    const booking = ui.get('book').onclick();
+    if (stage === 'users') ui.pending[1].reject(Error('Cannot create user'));
+    else {
+      ui.pending[1].reply({ id: 'u1' });
+      await flush();
+      ui.pending[2].reply({ error: 'Cannot book ride' }, 502);
+    }
+    await booking;
+    for (const id of ['name', 'method', 'choosePickup', 'chooseDestination', 'locate', 'book']) {
+      assert.equal(ui.get(id).disabled, false, `${id} is available after ${stage} fails`);
+    }
+    assert.equal(ui.get('bookingForm').attributes['aria-busy'], 'false');
+    assert.doesNotMatch(ui.get('message').textContent, /Cannot/);
+    assert.match(ui.get('message').textContent, stage === 'users' ? /Không kết nối được dịch vụ/ : /chưa được xác nhận/);
+    assert.equal(ui.get('book').textContent, 'Thử đặt xe lại');
+    assert.equal(ui.get('message').hidden, false);
+    ui.point(10.82, 106.74);
+    assert.equal(ui.pending.at(-1).url, '/api/quote', 'a new trip can be selected after failure');
+  }
+});
+
+test('a geolocation result started before booking cannot change the confirmed trip', async () => {
+  for (const timing of ['during', 'after']) {
+    for (const result of ['success', 'error']) {
+      const ui = setup();
+      await readyTrip(ui);
+      ui.get('locate').onclick();
+      const oldLocation = ui.locations[0];
+      const pickupLabel = ui.get('pickupLabel').textContent;
+      const booking = ui.get('book').onclick();
+      ui.pending[1].reply({ id: 'u1' });
+      await flush();
+      if (timing === 'after') {
+        ui.pending[2].reply(rideResult());
+        await booking;
+      }
+      if (result === 'success') oldLocation.success({ coords: { latitude: 11, longitude: 107 } });
+      else oldLocation.error();
+      assert.equal(ui.get('pickupLabel').textContent, pickupLabel);
+      assert.equal(ui.pending.length, 3, 'the late geolocation does not request a new quote');
+      assert.equal(ui.mapCalls.views.length, 1, 'the map does not jump to the late location');
+      assert.equal(ui.get('message').textContent, '');
+      assert.deepEqual(ui.pending[2].body.pickup, { lat: 10.7769, lng: 106.7009 });
+      if (timing === 'during') {
+        ui.pending[2].reply(rideResult());
+        await booking;
+      }
+    }
+  }
+});
+
+test('new geolocation works after booking failure while the old callback stays invalid', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  ui.get('locate').onclick();
+  const booking = ui.get('book').onclick();
+  ui.pending[1].reject(Error('Cannot create user'));
+  await booking;
+  ui.locations[0].success({ coords: { latitude: 11, longitude: 107 } });
+  assert.equal(ui.pending.length, 2);
+  ui.get('locate').onclick();
+  ui.locations[1].success({ coords: { latitude: 10.8, longitude: 106.72 } });
+  assert.equal(ui.get('pickupLabel').attributes.title, '10.80000, 106.72000');
+  assert.equal(ui.pending[2].url, '/api/quote');
+  assert.deepEqual(ui.pending[2].body.pickup, { lat: 10.8, lng: 106.72 });
+  assert.equal(ui.get('book').disabled, true, 'a new quote is required for the new location');
+});
+
+test('selecting new points aborts the old quote without showing a cancellation error', async () => {
+  const ui = setup();
+  ui.name('Khôi');
+  ui.selectTrip();
+  const oldRequest = ui.pending[0];
+  assert.equal(oldRequest.signal.aborted, false);
+  ui.point(10.82, 106.74);
+  assert.equal(oldRequest.signal.aborted, true);
+  assert.equal(ui.pending[1].signal.aborted, false);
+  await flush();
+  assert.equal(ui.get('message').textContent, '');
+  assert.match(ui.get('quoteStatus').textContent, /Đang tính giá/);
+  assert.equal(ui.get('book').disabled, true);
+  ui.pending[1].reply({ fare: 42000, distanceKm: 4.2 });
+  await flush();
+  assert.equal(ui.get('fare').textContent, '42.000 ₫');
+  assert.equal(ui.get('book').disabled, false);
+});
+
+test('old replies cannot release the booking button while the latest quote is pending', async () => {
+  for (const oldResult of ['success', 'error']) {
+    const ui = setup({ respectAbort: false });
+    ui.name('Khôi');
+    ui.selectTrip();
+    ui.point(10.82, 106.74);
+    if (oldResult === 'success') ui.pending[0].reply({ fare: 28000, distanceKm: 2.2 });
+    else ui.pending[0].reject(Error('Old request failed'));
+    await flush();
+    assert.equal(ui.get('fare').textContent, '— ₫');
+    assert.equal(ui.get('message').textContent, '');
+    assert.equal(ui.get('fareEstimate').attributes['aria-busy'], 'true');
+    assert.equal(ui.get('book').disabled, true);
+    ui.pending[1].reply({ fare: 42000, distanceKm: 4.2 });
+    await flush();
+    assert.equal(ui.get('fare').textContent, '42.000 ₫');
+  }
+});
+
+test('an obsolete success cannot hide the latest quote failure', async () => {
+  const ui = setup({ respectAbort: false });
+  ui.name('Khôi');
+  ui.selectTrip();
+  ui.point(10.82, 106.74);
+  ui.pending[1].reply({ error: 'Latest quote unavailable' }, 502);
+  await flush();
+  ui.pending[0].reply({ fare: 28000, distanceKm: 2.2 });
+  await flush();
+  assert.match(ui.get('quoteStatus').textContent, /Dịch vụ tính giá tạm thời gián đoạn/);
+  assert.equal(ui.get('retryQuote').hidden, false);
+  assert.equal(ui.get('fare').textContent, '— ₫');
+  assert.equal(ui.get('book').disabled, true);
+});
+
+test('settling an older request cannot prevent cancellation of the current request', async () => {
+  const ui = setup();
+  ui.name('Khôi');
+  ui.selectTrip();
+  ui.point(10.81, 106.73);
+  await flush();
+  ui.point(10.82, 106.74);
+  assert.equal(ui.pending[1].signal.aborted, true);
+  assert.equal(ui.pending[2].signal.aborted, false);
+  await flush();
+  assert.equal(ui.get('message').textContent, '');
+  ui.pending[2].reply({ fare: 42000, distanceKm: 4.2 });
+  await flush();
+  assert.equal(ui.get('fare').textContent, '42.000 ₫');
+  assert.equal(ui.get('book').disabled, false);
+});
+
+const place = {
+  name: 'Chợ Bến Thành', address: 'Bến Thành, Thành phố Hồ Chí Minh',
+  label: 'Chợ Bến Thành, Bến Thành, Thành phố Hồ Chí Minh', lat: 10.77253, lng: 106.69804
+};
+const firstResult = (ui, kind = 'destination') => ui.get(kind + 'Results').children[0].children[0];
+
+test('typing a destination invalidates the old point and quote before querying suggestions', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  ui.searchText('Chợ Bến Thành');
+  assert.equal(ui.pending.length, 1);
+  assert.equal(ui.get('book').disabled, true);
+  assert.equal(ui.get('fare').textContent, '— ₫');
+  assert.equal(ui.get('destinationLabel').textContent, 'Chưa chọn điểm đến');
+  const search = ui.search();
+  const url = new URL(ui.pending[1].url, 'http://localhost');
+  assert.equal(url.pathname, '/api/places');
+  assert.equal(url.searchParams.get('q'), 'Chợ Bến Thành');
+  assert.equal(url.searchParams.get('lat'), '10.7769');
+  assert.equal(ui.pending[1].body, undefined);
+  ui.pending[1].reply({ results: [place] });
+  await search;
+  assert.equal(ui.get('book').disabled, true, 'showing results does not select a point');
+  firstResult(ui).onclick();
+  assert.equal(ui.get('destinationLabel').textContent, place.label);
+  assert.equal(ui.pending[2].url, '/api/quote');
+  assert.deepEqual(ui.pending[2].body.destination, { lat: place.lat, lng: place.lng });
+  ui.pending[2].reply({ fare: 18000, distanceKm: 0.7 });
+  await flush();
+  assert.equal(ui.get('fare').textContent, '18.000 ₫');
+  assert.equal(ui.get('book').disabled, false);
+});
+
+test('a destination can be searched before choosing a pickup, then quoted once a pickup is chosen', async () => {
+  const ui = setup();
+  ui.name('Khôi');
+  ui.searchText('Chợ Bến Thành');
+  const search = ui.search();
+  ui.pending[0].reply({ results: [place] });
+  await search;
+  firstResult(ui).onclick();
+  assert.equal(ui.pending.length, 1);
+  assert.equal(ui.get('book').disabled, true);
+  assert.equal(ui.get('destinationSearch').value, place.label);
+  assert.equal(ui.get('destinationResults').hidden, true);
+  ui.get('choosePickup').onclick();
+  ui.point(10.7769, 106.7009);
+  assert.equal(ui.pending[1].url, '/api/quote');
+  assert.deepEqual(ui.pending[1].body.destination, { lat: place.lat, lng: place.lng });
+});
+
+test('editing the search cancels the old query and ignores its late results or error', async () => {
+  for (const response of ['results', 'error']) {
+    const ui = setup({ respectAbort: false });
+    ui.searchText('Chợ Bến Thành');
+    const oldSearch = ui.search();
+    ui.searchText('Dinh Độc Lập');
+    assert.equal(ui.pending[0].signal.aborted, true);
+    const newSearch = ui.search();
+    ui.pending[1].reply({ results: [{ ...place, name: 'Dinh Độc Lập', label: 'Dinh Độc Lập, Hồ Chí Minh' }] });
+    await newSearch;
+    if (response === 'results') ui.pending[0].reply({ results: [place] });
+    else ui.pending[0].reject(Error('Old search failed'));
+    await oldSearch;
+    assert.equal(firstResult(ui).children[0].textContent, 'Dinh Độc Lập');
+    assert.match(ui.get('destinationSearchStatus').textContent, /Tìm thấy 1/);
+  }
+});
+
+test('empty results and search failures allow retry without enabling booking', async () => {
+  for (const response of ['empty', 'error']) {
+    const ui = setup();
+    await readyTrip(ui);
+    ui.searchText('Địa điểm không rõ');
+    const search = ui.search();
+    if (response === 'empty') ui.pending[1].reply({ results: [] });
+    else ui.pending[1].reply({ error: 'Chưa kết nối được tìm kiếm' }, 502);
+    await search;
+    assert.equal(ui.get('book').disabled, true);
+    assert.equal(ui.get('searchDestination').disabled, false);
+    assert.equal(ui.get('destinationResults').hidden, true);
+    assert.match(ui.get('destinationSearchStatus').textContent, response === 'empty' ? /Không tìm thấy/ : /Chưa kết nối/);
+    ui.searchText('Chợ Bến Thành');
+    const retry = ui.search();
+    ui.pending[2].reply({ results: [place] });
+    await retry;
+    assert.equal(ui.get('destinationResults').hidden, false);
+  }
+});
+
+test('manual map selection cancels a pending search and replaces a searched destination', async () => {
+  const ui = setup({ respectAbort: false });
+  ui.searchText('Chợ Bến Thành');
+  const search = ui.search();
+  ui.get('chooseDestination').onclick();
+  ui.point(10.8, 106.72);
+  ui.pending[0].reply({ results: [place] });
+  await search;
+  assert.equal(ui.get('destinationResults').hidden, true);
+  assert.equal(ui.get('destinationSearch').value, '');
+  assert.equal(ui.get('destinationLabel').attributes.title, '10.80000, 106.72000');
+});
+
+test('old result buttons cannot select a place after editing or during booking', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  ui.searchText('Chợ Bến Thành');
+  const search = ui.search();
+  ui.pending[1].reply({ results: [place] });
+  await search;
+  const oldButton = firstResult(ui);
+  ui.searchText('Địa chỉ mới');
+  oldButton.onclick();
+  assert.equal(ui.pending.length, 2);
+  assert.equal(ui.get('destinationLabel').textContent, 'Chưa chọn điểm đến');
+  ui.point();
+  ui.pending[2].reply({ fare: 28000, distanceKm: 2.2 });
+  await flush();
+  const booking = ui.get('book').onclick();
+  const count = ui.pending.length;
+  oldButton.onclick();
+  await ui.search();
+  assert.equal(ui.pending.length, count);
+  assert.equal(ui.get('destinationSearch').disabled, true);
+  assert.equal(ui.get('searchDestination').disabled, true);
+  ui.pending[3].reject(Error('Booking failed'));
+  await booking;
+  assert.equal(ui.get('destinationSearch').disabled, false);
+  assert.equal(ui.get('searchDestination').disabled, false);
+});
+
+test('short input does not query the provider and result labels are rendered as text', async () => {
+  const ui = setup();
+  ui.searchText('a');
+  await ui.search();
+  assert.equal(ui.pending.length, 0);
+  assert.match(ui.get('destinationSearchStatus').textContent, /2 đến 160/);
+  ui.searchText('Địa danh');
+  const search = ui.search();
+  const name = '<img src=x onerror=alert(1)>';
+  ui.pending[0].reply({ results: [{ ...place, name }] });
+  await search;
+  assert.equal(firstResult(ui).children[0].textContent, name);
+});
+
+const pickupPlace = {
+  name: 'Điểm đón mẫu', address: 'Phường Bến Thành, Thành phố Hồ Chí Minh',
+  label: 'Điểm đón mẫu, Phường Bến Thành, Thành phố Hồ Chí Minh', lat: 10.78, lng: 106.69
+};
+
+test('editing and searching pickup preserves the destination and recalculates the quote', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const destinationLabel = ui.get('destinationLabel').textContent;
+  ui.searchText('Điểm đón mẫu', 'pickup');
+  assert.equal(ui.get('pickupLabel').textContent, 'Chưa chọn điểm đón');
+  assert.equal(ui.get('destinationLabel').textContent, destinationLabel);
+  assert.equal(ui.get('fare').textContent, '— ₫');
+  assert.equal(ui.get('book').disabled, true);
+  assert.equal(ui.pending.length, 1, 'typing does not send a lookup');
+  const search = ui.search('pickup');
+  const url = new URL(ui.pending[1].url, 'http://localhost');
+  assert.equal(url.searchParams.get('lat'), '10.79', 'pickup search is biased to the selected destination');
+  ui.pending[1].reply({ results: [pickupPlace] });
+  await search;
+  firstResult(ui, 'pickup').onclick();
+  assert.equal(ui.get('pickupLabel').textContent, pickupPlace.label);
+  assert.deepEqual(ui.pending[2].body, {
+    pickup: { lat: pickupPlace.lat, lng: pickupPlace.lng },
+    destination: { lat: 10.79, lng: 106.71 }
+  });
+  ui.pending[2].reply({ fare: 32000, distanceKm: 2.8 });
+  await flush();
+  assert.equal(ui.get('fare').textContent, '32.000 ₫');
+  assert.equal(ui.get('book').disabled, false);
+});
+
+test('both endpoints can be entered in either order and the selected coordinates are booked', async () => {
+  for (const order of [['pickup', 'destination'], ['destination', 'pickup']]) {
+    const ui = setup();
+    ui.name('Khôi');
+    for (const kind of order) {
+      const result = kind === 'pickup' ? pickupPlace : place;
+      ui.searchText(result.name, kind);
+      const search = ui.search(kind);
+      ui.pending.at(-1).reply({ results: [result] });
+      await search;
+      firstResult(ui, kind).onclick();
+    }
+    assert.equal(ui.pending.at(-1).url, '/api/quote');
+    ui.pending.at(-1).reply({ fare: 28000, distanceKm: 2.2 });
+    await flush();
+    const booking = ui.get('book').onclick();
+    ui.pending.at(-1).reply({ id: 'u1' });
+    await flush();
+    assert.deepEqual(ui.pending.at(-1).body, {
+      userId: 'u1', pickup: { lat: pickupPlace.lat, lng: pickupPlace.lng },
+      destination: { lat: place.lat, lng: place.lng }, method: 'cash'
+    });
+    assert.equal(ui.get('pickupSearch').disabled, true);
+    assert.equal(ui.get('searchPickup').disabled, true);
+    ui.pending.at(-1).reply(rideResult());
+    await booking;
+    assert.equal(ui.get('pickupSearch').disabled, false);
+    assert.equal(ui.get('searchPickup').disabled, false);
+  }
+});
+
+test('pickup and destination lookups maintain separate result lists and cancellation', async () => {
+  const ui = setup();
+  ui.searchText('Điểm đón mẫu', 'pickup');
+  const pickupSearch = ui.search('pickup');
+  ui.searchText('Chợ Bến Thành');
+  const destinationSearch = ui.search();
+  assert.equal(ui.pending[0].signal.aborted, false);
+  ui.pending[1].reply({ results: [place] });
+  await destinationSearch;
+  firstResult(ui).onclick();
+  assert.equal(ui.pending[0].signal.aborted, false);
+  ui.pending[0].reply({ results: [pickupPlace] });
+  await pickupSearch;
+  assert.equal(ui.get('destinationLabel').textContent, place.label);
+  assert.equal(firstResult(ui, 'pickup').children[0].textContent, pickupPlace.name);
+  firstResult(ui, 'pickup').onclick();
+  assert.deepEqual(ui.pending[2].body.destination, { lat: place.lat, lng: place.lng });
+});
+
+test('late geolocation cannot overwrite an entered pickup and a new geolocation can replace it', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  ui.get('locate').onclick();
+  ui.searchText('Điểm đón mẫu', 'pickup');
+  const search = ui.search('pickup');
+  ui.pending[1].reply({ results: [pickupPlace] });
+  await search;
+  firstResult(ui, 'pickup').onclick();
+  const requests = ui.pending.length;
+  ui.locations[0].success({ coords: { latitude: 11, longitude: 107 } });
+  ui.locations[0].error();
+  assert.equal(ui.get('pickupLabel').textContent, pickupPlace.label);
+  assert.equal(ui.pending.length, requests);
+  assert.equal(ui.get('message').textContent, '');
+  ui.get('locate').onclick();
+  ui.locations[1].success({ coords: { latitude: 10.8, longitude: 106.72 } });
+  assert.equal(ui.get('pickupSearch').value, '');
+  assert.equal(ui.get('pickupLabel').attributes.title, '10.80000, 106.72000');
+  assert.deepEqual(ui.pending.at(-1).body.pickup, { lat: 10.8, lng: 106.72 });
+});
+
+test('manual pickup selection cancels the old lookup and ignores its late results', async () => {
+  const ui = setup({ respectAbort: false });
+  ui.searchText('Điểm đón mẫu', 'pickup');
+  const search = ui.search('pickup');
+  ui.get('choosePickup').onclick();
+  ui.point(10.8, 106.72);
+  assert.equal(ui.pending[0].signal.aborted, true);
+  ui.pending[0].reply({ results: [pickupPlace] });
+  await search;
+  assert.equal(ui.get('pickupResults').hidden, true);
+  assert.equal(ui.get('pickupSearch').value, '');
+  assert.equal(ui.get('pickupLabel').attributes.title, '10.80000, 106.72000');
+});
+
+test('failed or empty pickup search preserves the destination and keeps booking blocked', async () => {
+  for (const response of ['empty', 'error']) {
+    const ui = setup();
+    await readyTrip(ui);
+    const destinationLabel = ui.get('destinationLabel').textContent;
+    ui.searchText('Địa chỉ chưa rõ', 'pickup');
+    const search = ui.search('pickup');
+    if (response === 'empty') ui.pending[1].reply({ results: [] });
+    else ui.pending[1].reply({ error: 'Chưa kết nối được tìm kiếm' }, 502);
+    await search;
+    assert.equal(ui.get('destinationLabel').textContent, destinationLabel);
+    assert.equal(ui.get('pickupLabel').textContent, 'Chưa chọn điểm đón');
+    assert.equal(ui.get('book').disabled, true);
+    assert.equal(ui.get('searchPickup').disabled, false);
+    assert.equal(ui.get('pickupResults').hidden, true);
+  }
+});
+
+test('map selections resolve readable names and marker labels without changing their coordinates', async () => {
+  const ui = setup();
+  ui.selectTrip();
+  assert.match(ui.get('pickupLabel').textContent, /Đang xác định/);
+  assert.equal(ui.reverseRequests.length, 2);
+  ui.reverseRequests[0].reply({ results: [pickupPlace] });
+  ui.reverseRequests[1].reply({ results: [place] });
+  await flush();
+  assert.equal(ui.get('pickupLabel').textContent, 'Gần ' + pickupPlace.label);
+  assert.equal(ui.get('destinationLabel').textContent, 'Gần ' + place.label);
+  assert.match(ui.markers[0].tooltip.textContent, /Đón: Gần Điểm đón mẫu/);
+  assert.match(ui.markers[1].tooltip.textContent, /Đến: Gần Chợ Bến Thành/);
+  assert.equal(ui.get('pickupSearch').value, pickupPlace.label);
+  assert.equal(ui.get('destinationSearch').value, place.label);
+  assert.equal(ui.pending.length, 1, 'address updates do not request a different quote');
+  assert.deepEqual(ui.pending[0].body, {
+    pickup: { lat: 10.7769, lng: 106.7009 }, destination: { lat: 10.79, lng: 106.71 }
+  });
+});
+
+test('address lookup failure or missing address keeps the selected point and valid quote usable', async () => {
+  for (const outcome of ['empty', 'error']) {
+    const ui = setup();
+    await readyTrip(ui);
+    if (outcome === 'empty') ui.reverseRequests[0].reply({ results: [] });
+    else ui.reverseRequests[0].reject(Error('Address lookup unavailable'));
+    await flush();
+    assert.equal(ui.get('pickupLabel').textContent, 'Vị trí đã chọn trên bản đồ');
+    assert.match(ui.get('pickupAddressNote').textContent, /Chưa tìm được địa chỉ/);
+    assert.equal(ui.get('book').disabled, false);
+    assert.equal(ui.get('fare').textContent, '28.000 ₫');
+  }
+});
+
+test('late address responses never overwrite a newer selected point', async () => {
+  const ui = setup({ respectAbort: false });
+  ui.point(10.77, 106.7);
+  ui.get('choosePickup').onclick();
+  ui.point(10.8, 106.72);
+  assert.equal(ui.reverseRequests[0].signal.aborted, true);
+  ui.reverseRequests[0].reply({ results: [place] });
+  await flush();
+  assert.match(ui.get('pickupLabel').textContent, /Đang xác định/);
+  ui.reverseRequests[1].reply({ results: [pickupPlace] });
+  await flush();
+  assert.equal(ui.get('pickupLabel').textContent, 'Gần ' + pickupPlace.label);
+  assert.equal(ui.get('pickupLabel').attributes.title, '10.80000, 106.72000');
+});
+
+test('editing a search prevents pending reverse lookup from replacing the typed query', async () => {
+  const ui = setup({ respectAbort: false });
+  ui.point(10.77, 106.7);
+  ui.searchText('Dinh Độc Lập', 'pickup');
+  ui.reverseRequests[0].reply({ results: [place] });
+  await flush();
+  assert.equal(ui.get('pickupSearch').value, 'Dinh Độc Lập');
+  assert.equal(ui.get('pickupLabel').textContent, 'Chưa chọn điểm đón');
+});
+
+test('ride results show both address labels, accept late address enrichment, and retain the booked route', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const booking = ui.get('book').onclick();
+  ui.pending[1].reply({ id: 'u1' });
+  await flush();
+  ui.pending[2].reply(rideResult());
+  await booking;
+  const route = ui.get('rideRoute');
+  ui.reverseRequests[0].reply({ results: [pickupPlace] });
+  ui.reverseRequests[1].reply({ results: [place] });
+  await flush();
+  assert.equal(route.children[0].children[0].textContent, 'Điểm đón: ');
+  assert.equal(route.children[0].children[1].textContent, 'Gần ' + pickupPlace.label);
+  assert.equal(route.children[1].children[1].textContent, 'Gần ' + place.label);
+  ui.point(10.82, 106.74);
+  ui.reverseRequests[2].reply({ results: [{ ...place, label: 'Địa điểm mới' }] });
+  await flush();
+  assert.equal(route.children[1].children[1].textContent, 'Gần ' + place.label);
+});
+
+test('cancelling a pending address after booking leaves a final fallback on the booked route', async () => {
+  const ui = setup({ respectAbort: false });
+  await readyTrip(ui);
+  const booking = ui.get('book').onclick();
+  ui.pending[1].reply({ id: 'u1' });
+  await flush();
+  ui.pending[2].reply(rideResult());
+  await booking;
+  const route = ui.get('rideRoute');
+  ui.point(10.82, 106.74);
+  assert.equal(route.children[1].children[1].textContent, 'Vị trí đã chọn trên bản đồ');
+  ui.reverseRequests[1].reply({ results: [place] });
+  await flush();
+  assert.equal(route.children[1].children[1].textContent, 'Vị trí đã chọn trên bản đồ');
+});
+
+test('expanded address matches are marked as references without moving the chosen point', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  ui.reverseRequests[0].reply({ results: [{ ...pickupPlace, match: 'nearby', searchRadiusMeters: 1000 }] });
+  await flush();
+  assert.equal(ui.get('pickupLabel').textContent, 'Gần ' + pickupPlace.label);
+  assert.match(ui.get('pickupAddressNote').textContent, /có thể cách xa ghim/);
+  assert.equal(ui.get('pickupLabel').attributes.title, '10.77690, 106.70090');
+  assert.equal(ui.get('book').disabled, false);
+});
+
+test('area-only matches show an explicit regional description instead of claiming a street address', async () => {
+  const ui = setup();
+  ui.point(11.012, 106.495);
+  ui.reverseRequests[0].reply({ results: [{ ...pickupPlace, label: 'Ấp Bình Hòa, Thành phố Hồ Chí Minh',
+    match: 'area', searchRadiusMeters: 5000 }] });
+  await flush();
+  assert.match(ui.get('pickupLabel').textContent, /^Khu vực lân cận:/);
+  assert.match(ui.get('pickupAddressNote').textContent, /Chưa có tên đường hoặc số nhà sát ghim/);
+  assert.equal(ui.get('pickupLabel').attributes.title, '11.01200, 106.49500');
+});
+
+test('both inputs search from two characters during continuous typing without resetting the deadline', async () => {
+  for (const kind of ['pickup', 'destination']) {
+    const ui = setup();
+    ui.searchText('C', kind);
+    await ui.advance(1000);
+    assert.equal(ui.pending.length, 0);
+    ui.searchText('Ch', kind);
+    await ui.advance(0);
+    ui.searchText('Chợ B', kind);
+    await ui.advance(0);
+    assert.equal(ui.pending.length, 0);
+    await ui.advance(1);
+    assert.equal(ui.pending.length, 1);
+    assert.equal(new URL(ui.pending[0].url, 'http://localhost').searchParams.get('q'), 'Chợ B');
+    ui.pending[0].reply({ results: [place] });
+    await flush();
+    assert.equal(ui.get(kind + 'Results').hidden, false);
+    assert.equal(ui.get(kind + 'Search').attributes['aria-expanded'], 'true');
+    assert.equal(ui.get('book').disabled, true, 'suggestions do not confirm a point');
+  }
+});
+
+test('manual search cancels the pending suggestion timer and does not send a duplicate request', async () => {
+  const ui = setup();
+  ui.searchText('Chợ Bến Thành');
+  const search = ui.search();
+  ui.pending[0].reply({ results: [place] });
+  await search;
+  await ui.advance(1000);
+  assert.equal(ui.pending.length, 1);
+});
+
+test('typing after a suggestion request cancels it and only the latest suggestions are displayed', async () => {
+  const ui = setup({ respectAbort: false });
+  ui.searchText('Chợ Bến');
+  await ui.advance(1);
+  ui.searchText('Dinh Độc Lập');
+  assert.equal(ui.pending[0].signal.aborted, true);
+  ui.pending[0].reply({ results: [place] });
+  await flush();
+  assert.equal(ui.get('destinationResults').hidden, true);
+  await ui.advance(1);
+  ui.pending[1].reply({ results: [{ ...place, name: 'Dinh Độc Lập', label: 'Dinh Độc Lập, Hồ Chí Minh' }] });
+  await flush();
+  assert.equal(firstResult(ui).children[0].textContent, 'Dinh Độc Lập');
+});
+
+test('arrow keys highlight suggestions and Enter confirms the highlighted place', async () => {
+  const ui = setup();
+  ui.name('Khôi');
+  ui.point(10.7769, 106.7009);
+  ui.searchText('Chợ Bến Thành');
+  await ui.advance(1);
+  ui.pending[0].reply({ results: [place, pickupPlace] });
+  await flush();
+  assert.equal(ui.key('ArrowUp'), true);
+  const options = ui.get('destinationResults').children.map(item => item.children[0]);
+  assert.equal(options[1].attributes['aria-selected'], 'true');
+  assert.equal(ui.key('ArrowDown'), true);
+  assert.equal(options[0].attributes['aria-selected'], 'true');
+  assert.equal(ui.get('destinationSearch').attributes['aria-activedescendant'], options[0].id);
+  assert.equal(ui.key('Enter'), true);
+  assert.equal(ui.get('destinationLabel').textContent, place.label);
+  assert.equal(ui.get('destinationResults').hidden, true);
+  assert.equal(ui.get('destinationSearch').attributes['aria-expanded'], 'false');
+  assert.deepEqual(ui.pending[1].body.destination, { lat: place.lat, lng: place.lng });
+});
+
+test('Escape closes suggestions, invalidates old options and cancels a pending lookup timer', async () => {
+  const ui = setup();
+  ui.searchText('Chợ Bến Thành');
+  await ui.advance(1);
+  ui.pending[0].reply({ results: [place] });
+  await flush();
+  const oldButton = firstResult(ui);
+  assert.equal(ui.key('Escape'), true);
+  assert.equal(ui.get('destinationResults').hidden, true);
+  assert.equal(ui.get('destinationSearch').attributes['aria-expanded'], 'false');
+  oldButton.onclick();
+  assert.equal(ui.get('destinationLabel').textContent, 'Chưa chọn điểm đến');
+  ui.searchText('Dinh Độc Lập');
+  ui.key('Escape');
+  await ui.advance(1000);
+  assert.equal(ui.pending.length, 1);
+});
+
+test('IME composition shows suggestions for partial text while Enter remains reserved for the IME', async () => {
+  const ui = setup();
+  ui.get('pickupSearch').listeners.compositionstart();
+  ui.searchText('Dinh Độc', 'pickup');
+  await ui.advance(1);
+  assert.equal(ui.pending.length, 1);
+  const partial = { ...pickupPlace, name: 'Dinh Độc Lập', label: 'Dinh Độc Lập, Hồ Chí Minh' };
+  ui.pending[0].reply({ results: [partial] });
+  await flush();
+  assert.equal(ui.get('pickupResults').hidden, false);
+  assert.equal(ui.key('ArrowDown', 'pickup'), false);
+  assert.equal(ui.key('Enter', 'pickup'), false);
+  assert.equal(ui.get('pickupLabel').textContent, 'Chưa chọn điểm đón');
+  ui.get('pickupSearch').value = 'Dinh Độc Lập';
+  ui.get('pickupSearch').listeners.compositionend();
+  await ui.advance(1);
+  assert.equal(ui.pending.length, 2);
+  assert.equal(new URL(ui.pending[1].url, 'http://localhost').searchParams.get('q'), 'Dinh Độc Lập');
+});
+
+test('choosing a point on the map cancels scheduled suggestions for that input', async () => {
+  const ui = setup();
+  ui.searchText('Chợ Bến Thành');
+  ui.get('chooseDestination').onclick();
+  ui.point(10.8, 106.72);
+  await ui.advance(1000);
+  assert.equal(ui.pending.length, 0);
+  assert.equal(ui.get('destinationLabel').attributes.title, '10.80000, 106.72000');
+});
+
+test('cached suggestions appear immediately for both inputs without duplicate network requests', async () => {
+  for (const kind of ['pickup', 'destination']) {
+    const ui = setup();
+    ui.searchText('Chợ Bến Thành', kind);
+    const search = ui.search(kind);
+    ui.pending[0].reply({ results: [place] });
+    await search;
+    ui.searchText('Dinh Độc Lập', kind);
+    ui.searchText(' CHỢ  BẾN THÀNH ', kind);
+    assert.equal(firstResult(ui, kind).children[0].textContent, place.name);
+    await ui.advance(1000);
+    assert.equal(ui.pending.length, 1);
+    assert.equal(ui.get('book').disabled, true);
+  }
+});
+
+test('typing or deleting text filters known addresses immediately and updates them after 1 ms', async () => {
+  const ui = setup();
+  ui.searchText('Chợ Bến');
+  const search = ui.search();
+  ui.pending[0].reply({ results: [place,
+    { ...pickupPlace, name: 'Dinh Độc Lập', label: 'Dinh Độc Lập' },
+    { ...pickupPlace, name: 'Bến xe Chợ Lớn', label: 'Bến xe Chợ Lớn, Thành phố Hồ Chí Minh' }] });
+  await search;
+  for (const query of ['cho ben th', 'cho']) {
+    ui.searchText(query);
+    assert.equal(ui.get('destinationResults').children.length, query === 'cho' ? 2 : 1,
+      'partial phrases match together rather than unrelated words spread across an address');
+    assert.equal(firstResult(ui).children[0].textContent, place.name);
+    assert.equal(ui.pending.length, 1);
+  }
+  await ui.advance(0);
+  assert.equal(ui.pending.length, 1);
+  await ui.advance(1);
+  assert.equal(ui.pending.length, 2);
+  assert.equal(firstResult(ui).children[0].textContent, place.name, 'filtered addresses remain selectable during refresh');
+  ui.pending[1].reply({ results: [place, pickupPlace] });
+  await flush();
+  assert.equal(ui.get('destinationResults').children.length, 2);
+  assert.equal(ui.get('destinationSearch').attributes['aria-expanded'], 'true');
+  ui.searchText('không liên quan');
+  assert.equal(ui.get('destinationResults').hidden, true, 'unrelated prior addresses are not suggested');
+});
+
+test('choosing an immediate cached suggestion cancels its refresh and prevents stale replacement', async () => {
+  const ui = setup({ respectAbort: false });
+  ui.searchText('Chợ Bến');
+  const search = ui.search();
+  ui.pending[0].reply({ results: [place] });
+  await search;
+  ui.searchText('cho ben th');
+  await ui.advance(1);
+  ui.key('ArrowDown');
+  ui.key('Enter');
+  assert.equal(ui.pending[1].signal.aborted, true);
+  assert.equal(ui.get('destinationLabel').textContent, place.label);
+  ui.pending[1].reply({ results: [pickupPlace] });
+  await flush();
+  assert.equal(ui.get('destinationResults').hidden, true);
+  assert.equal(ui.get('destinationLabel').textContent, place.label);
+});
+
+test('matching cached addresses remain available if the refresh fails', async () => {
+  const ui = setup();
+  ui.searchText('Chợ Bến');
+  const search = ui.search();
+  ui.pending[0].reply({ results: [place] });
+  await search;
+  ui.searchText('cho ben thanh');
+  await ui.advance(1);
+  ui.pending[1].reject(Error('Network unavailable'));
+  await flush();
+  assert.equal(firstResult(ui).children[0].textContent, place.name);
+  assert.match(ui.get('destinationSearchStatus').textContent, /vẫn có thể chọn/);
+  assert.equal(ui.get('searchDestination').disabled, false);
+});
+
+test('suggestion cache expires and does not reuse a different location bias', async () => {
+  const ui = setup();
+  ui.searchText('Chợ Bến Thành');
+  const search = ui.search();
+  ui.pending[0].reply({ results: [place] });
+  await search;
+  ui.searchText('');
+  await ui.advance(5 * 60 * 1000);
+  ui.searchText('Chợ Bến Thành');
+  assert.equal(ui.get('destinationResults').hidden, true);
+  await ui.advance(1);
+  ui.pending[1].reply({ results: [place] });
+  await flush();
+  ui.point(10.8, 106.72);
+  ui.searchText('Chợ Bến Thành');
+  assert.equal(ui.get('destinationResults').hidden, true);
+  await ui.advance(1);
+  assert.equal(ui.pending.length, 3);
+  assert.equal(new URL(ui.pending[2].url, 'http://localhost').searchParams.get('lat'), '10.8');
+});
+
+test('an in-flight prefix reply provides matching suggestions while typing continues, then searches the latest text', async () => {
+  for (const kind of ['pickup', 'destination']) {
+    const ui = setup();
+    ui.searchText('Ch', kind);
+    await ui.advance(1);
+    ui.searchText('Chợ B', kind);
+    await ui.advance(100);
+    ui.searchText('Chợ Bến T', kind);
+    await ui.advance(1);
+    assert.equal(ui.pending.length, 1, 'new letters are coalesced while one request is active');
+    assert.equal(ui.pending[0].signal.aborted, false, 'typing the same name does not repeatedly discard a cold lookup');
+    ui.pending[0].reply({ results: [place, pickupPlace] });
+    await flush();
+    assert.equal(ui.get(kind + 'Search').value, 'Chợ Bến T');
+    assert.equal(ui.get(kind + 'Results').children.length, 1, 'only matches for the newer text are displayed');
+    assert.equal(firstResult(ui, kind).children[0].textContent, place.name);
+    const oldButton = firstResult(ui, kind);
+    ui.searchText('Chợ Bến Th', kind);
+    oldButton.onclick();
+    assert.equal(ui.get(kind + 'Label').textContent, 'Chưa chọn ' + (kind === 'pickup' ? 'điểm đón' : 'điểm đến'));
+    await ui.advance(1);
+    assert.equal(ui.pending.length, 2);
+    assert.equal(new URL(ui.pending[1].url, 'http://localhost').searchParams.get('q'), 'Chợ Bến Th');
+    ui.pending[1].reply({ results: [place] });
+    await flush();
+    assert.equal(firstResult(ui, kind).children[0].textContent, place.name);
+    assert.equal(ui.get('book').disabled, true);
+  }
+});
+
+test('a prefix response with no match for the newer text does not show unrelated options and still refreshes', async () => {
+  const ui = setup();
+  ui.searchText('Chợ');
+  await ui.advance(1);
+  ui.searchText('Chợ Bình Tây');
+  ui.pending[0].reply({ results: [place] });
+  await flush();
+  assert.equal(ui.get('destinationResults').hidden, true);
+  assert.match(ui.get('destinationSearchStatus').textContent, /Đang cập nhật/);
+  await ui.advance(1);
+  assert.equal(new URL(ui.pending[1].url, 'http://localhost').searchParams.get('q'), 'Chợ Bình Tây');
+});
+
+test('Escape stops an in-flight prefix and prevents a late reply from restarting suggestions', async () => {
+  const ui = setup({ respectAbort: false });
+  ui.searchText('Ch');
+  await ui.advance(1);
+  ui.searchText('Chợ Bến T');
+  ui.key('Escape');
+  assert.equal(ui.pending[0].signal.aborted, true);
+  ui.pending[0].reply({ results: [place] });
+  await flush();
+  await ui.advance(1000);
+  assert.equal(ui.pending.length, 1);
+  assert.equal(ui.get('destinationResults').hidden, true);
+  assert.match(ui.get('destinationSearchStatus').textContent, /Đã đóng/);
+});
+
+test('dropdown opens while loading, closes on blur and reopens cached matches on focus', async () => {
+  const ui = setup({ respectAbort: false });
+  ui.searchText('Chợ Bến');
+  assert.equal(ui.get('destinationDropdown').hidden, false);
+  assert.equal(ui.get('destinationLoading').hidden, false);
+  await ui.advance(1);
+  ui.pending[0].reply({ results: [place] });
+  await flush();
+  assert.equal(ui.get('destinationLoading').hidden, true);
+  ui.get('destinationSearch').listeners.blur();
+  assert.equal(ui.get('destinationDropdown').hidden, true);
+  ui.get('destinationSearch').listeners.focus();
+  assert.equal(ui.get('destinationDropdown').hidden, false);
+  assert.equal(firstResult(ui).children[0].textContent, place.name);
+  assert.equal(ui.pending.length, 1);
+});
+
+test('suggestions mark the typed text and bold the completion without interpreting HTML', async () => {
+  const ui = setup();
+  ui.searchText('cho ben');
+  const search = ui.search();
+  ui.pending[0].reply({ results: [place] });
+  await search;
+  const name = firstResult(ui).children[0];
+  assert.equal(name.textContent, 'Chợ Bến Thành');
+  assert.equal(name.children[1].textContent, 'Chợ Bến');
+  assert.equal(name.children[1].className, 'suggestion-typed');
+  assert.equal(name.children[2].textContent, ' Thành');
+  let prevented = false;
+  firstResult(ui).onmousedown({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, 'clicking an option keeps input focus until selection');
+});
+
+test('network refresh preserves the highlighted location for Enter selection', async () => {
+  const ui = setup();
+  ui.searchText('Chợ Bến');
+  const search = ui.search();
+  ui.pending[0].reply({ results: [place] });
+  await search;
+  ui.searchText('cho ben th');
+  ui.key('ArrowDown');
+  await ui.advance(1);
+  assert.equal(firstResult(ui).attributes['aria-selected'], 'true');
+  ui.pending[1].reply({ results: [pickupPlace, place] });
+  await flush();
+  const options = ui.get('destinationResults').children.map(item => item.children[0]);
+  assert.equal(options[1].attributes['aria-selected'], 'true');
+  ui.key('Enter');
+  assert.equal(ui.get('destinationLabel').textContent, place.label);
+  assert.equal(ui.get('destinationDropdown').hidden, true);
+});
+
+test('cached suggestions survive a page reload within the same browser session', async () => {
+  const storage = new Map();
+  const first = setup({ storage });
+  first.searchText('Chợ Bến Thành');
+  const search = first.search();
+  first.pending[0].reply({ results: [place] });
+  await search;
+  const reloaded = setup({ storage });
+  reloaded.searchText('Chợ Bến Thành');
+  assert.equal(firstResult(reloaded).children[0].textContent, place.name);
+  await reloaded.advance(1000);
+  assert.equal(reloaded.pending.length, 0);
+  const corrupt = setup({ storage: new Map([['cloudride-place-suggestions-v1', '{invalid json']]) });
+  corrupt.searchText('Chợ Bến Thành');
+  await corrupt.advance(1);
+  assert.equal(corrupt.pending.length, 1, 'invalid browser cache cannot break search');
+});
+
+test('cached address matching accepts incomplete ordered words across administrative names', async () => {
+  const ui = setup();
+  ui.searchText('Tam Phước');
+  const search = ui.search();
+  const result = { ...place, name: 'Tam Phước', label: 'Tam Phước, Thành phố Biên Hòa, Đồng Nai' };
+  ui.pending[0].reply({ results: [result] });
+  await search;
+  ui.searchText('tam phuoc bien');
+  assert.equal(firstResult(ui).attributes['aria-label'], result.label);
+  ui.searchText('biên tam');
+  assert.equal(ui.get('destinationResults').hidden, true, 'the word order must still match');
+});
+
+test('clear button cancels suggestions, clears the selected point and keeps the other endpoint', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  ui.searchText('Chợ Bến Thành');
+  await ui.advance(1);
+  const request = ui.pending[1];
+  ui.get('destinationClear').onclick();
+  assert.equal(request.signal.aborted, true);
+  assert.equal(ui.get('destinationSearch').value, '');
+  assert.equal(ui.get('destinationClear').hidden, true);
+  assert.equal(ui.get('destinationDropdown').hidden, true);
+  assert.equal(ui.get('destinationLabel').textContent, 'Chưa chọn điểm đến');
+  assert.match(ui.get('pickupLabel').attributes.title, /10.77690/);
+  assert.equal(ui.get('book').disabled, true);
+});
+
+test('retrying a failed quote keeps both points, rejects duplicate retries and enables booking only after success', async () => {
+  const ui = setup();
+  ui.name('Khôi');
+  ui.selectTrip();
+  const original = ui.pending[0].body;
+  ui.pending[0].reply({ error: 'Internal upstream error' }, 503);
+  await flush();
+  const labels = ['pickup', 'destination'].map(kind => ui.get(kind + 'Label').textContent);
+  assert.equal(ui.get('retryQuote').hidden, false);
+  assert.equal(ui.get('retryQuote').disabled, false);
+  const retry = ui.get('retryQuote').onclick();
+  await ui.get('retryQuote').onclick();
+  assert.equal(ui.pending.length, 2);
+  assert.deepEqual(ui.pending[1].body, original);
+  assert.equal(ui.markers.length, 2, 'retry does not recreate or move markers');
+  assert.equal(ui.get('retryQuote').hidden, true);
+  assert.equal(ui.get('book').disabled, true);
+  assert.deepEqual(['pickup', 'destination'].map(kind => ui.get(kind + 'Label').textContent), labels);
+  ui.pending[1].reply({ fare: 28000, distanceKm: 2.2 });
+  await retry;
+  assert.equal(ui.get('book').disabled, false);
+  assert.equal(ui.get('retryQuote').hidden, true);
+  assert.equal(ui.get('fare').textContent, '28.000 ₫');
+});
+
+test('changing a point during a quote retry cancels it and ignores its late success', async () => {
+  const ui = setup({ respectAbort: false });
+  ui.name('Khôi');
+  ui.selectTrip();
+  ui.pending[0].reply({ error: 'Busy' }, 503);
+  await flush();
+  const retry = ui.get('retryQuote').onclick();
+  ui.point(10.83, 106.75);
+  assert.equal(ui.pending[1].signal.aborted, true);
+  ui.pending[1].reply({ fare: 999000, distanceKm: 99 });
+  await retry;
+  assert.equal(ui.get('fare').textContent, '— ₫');
+  assert.equal(ui.get('book').disabled, true);
+  assert.equal(ui.get('retryQuote').hidden, true);
+  ui.pending[2].reply({ fare: 35000, distanceKm: 3 });
+  await flush();
+  assert.equal(ui.get('fare').textContent, '35.000 ₫');
+});
+
+test('network, server, invalid JSON and invalid quote data produce actionable Vietnamese errors', async () => {
+  for (const outcome of ['network', 'server', 'json', 'invalid']) {
+    const ui = setup();
+    ui.selectTrip();
+    if (outcome === 'network') ui.pending[0].reject(TypeError('Failed to fetch'));
+    if (outcome === 'server') ui.pending[0].invalidJson(503);
+    if (outcome === 'json') ui.pending[0].invalidJson();
+    if (outcome === 'invalid') ui.pending[0].reply({ fare: 'invalid' });
+    await flush();
+    assert.match(ui.get('quoteStatus').textContent, /Tính lại giá/);
+    assert.doesNotMatch(ui.get('quoteStatus').textContent, /Failed to fetch|Unexpected token|SyntaxError/);
+    assert.match(ui.get('quoteStatus').textContent, outcome === 'network' ? /Không kết nối/
+      : outcome === 'server' ? /tạm thời gián đoạn/ : /không hợp lệ/);
+    assert.equal(ui.get('retryQuote').hidden, false);
+    assert.equal(ui.get('book').disabled, true);
+  }
+});
+
+test('quote requests time out after 20 seconds and recover through explicit retry', async () => {
+  const ui = setup();
+  ui.name('Khôi');
+  ui.selectTrip();
+  await ui.advance(19999);
+  assert.match(ui.get('quoteStatus').textContent, /Đang tính giá/);
+  await ui.advance(1);
+  assert.equal(ui.pending[0].signal.aborted, true);
+  assert.match(ui.get('quoteStatus').textContent, /phản hồi quá lâu/);
+  assert.equal(ui.get('book').disabled, true);
+  await ui.advance(30000);
+  assert.equal(ui.pending.length, 1, 'the app does not retry automatically');
+  const retry = ui.get('retryQuote').onclick();
+  ui.pending[1].reply({ fare: 28000, distanceKm: 2.2 });
+  await retry;
+  assert.equal(ui.get('book').disabled, false);
+});
+
+test('booking timeouts unlock controls and warn when ride creation has an uncertain result', async () => {
+  for (const stage of ['user', 'ride']) {
+    const ui = setup();
+    await readyTrip(ui);
+    const booking = ui.get('book').onclick();
+    if (stage === 'ride') { ui.pending[1].reply({ id: 'u1' }); await flush(); }
+    const pending = ui.pending.at(-1);
+    await ui.advance(20000);
+    await booking;
+    assert.equal(pending.signal.aborted, true);
+    assert.equal(ui.get('name').disabled, false);
+    assert.equal(ui.get('book').disabled, false);
+    assert.equal(ui.get('book').textContent, 'Thử đặt xe lại');
+    assert.match(ui.get('message').textContent, stage === 'user' ? /phản hồi quá lâu/ : /có thể tạo thêm một chuyến/);
+    const count = ui.pending.length;
+    await ui.advance(30000);
+    assert.equal(ui.pending.length, count, 'booking POST requests are never retried automatically');
+    assert.equal(ui.get('fare').textContent, '28.000 ₫');
+  }
+});
+
+test('no drivers error allows a manual retry with the preserved trip and clears feedback after success', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const first = ui.get('book').onclick();
+  ui.pending[1].reply({ id: 'u1' });
+  await flush();
+  ui.pending[2].reply({ error: 'Không có tài xế' }, 400);
+  await first;
+  assert.match(ui.get('message').textContent, /chưa có tài xế phù hợp/);
+  assert.equal(ui.get('ride').hidden, true);
+  const second = ui.get('book').onclick();
+  await ui.get('book').onclick();
+  assert.equal(ui.pending.length, 4);
+  ui.pending[3].reply({ id: 'u2' });
+  await flush();
+  assert.deepEqual(ui.pending[4].body.pickup, ui.pending[2].body.pickup);
+  assert.deepEqual(ui.pending[4].body.destination, ui.pending[2].body.destination);
+  ui.pending[4].reply(rideResult());
+  await second;
+  assert.equal(ui.get('message').hidden, true);
+  assert.equal(ui.get('book').textContent, 'Chuyến đã được đặt');
+  assert.equal(ui.get('ride').hidden, false);
+});
+
+test('malformed user and ride responses do not expose technical errors or render a false success', async () => {
+  for (const stage of ['user', 'ride']) {
+    const ui = setup();
+    await readyTrip(ui);
+    const booking = ui.get('book').onclick();
+    if (stage === 'user') ui.pending[1].reply(null);
+    else {
+      ui.pending[1].reply({ id: 'u1' });
+      await flush();
+      ui.pending[2].reply({ id: 'r1' });
+    }
+    await booking;
+    assert.equal(ui.get('ride').hidden, true);
+    assert.equal(ui.get('book').disabled, false);
+    assert.doesNotMatch(ui.get('message').textContent, /undefined|TypeError|Cannot read/);
+    if (stage === 'user') assert.equal(ui.pending.length, 2, 'invalid users cannot be used to book');
+    else assert.match(ui.get('message').textContent, /chưa được xác nhận/);
+  }
+});
+
+test('location permission, unavailable and timeout errors explain how to enter pickup manually', async () => {
+  for (const code of [1, 2, 3]) {
+    const ui = setup();
+    await readyTrip(ui);
+    ui.get('locate').onclick();
+    assert.equal(ui.locations[0].options.timeout, 10000);
+    ui.locations[0].error({ code });
+    assert.match(ui.get('message').textContent, /nhập điểm đón hoặc chọn trên bản đồ/);
+    assert.match(ui.get('message').textContent, code === 1 ? /chưa cho phép/ : code === 3 ? /quá nhiều thời gian/ : /Không lấy được/);
+    assert.equal(ui.get('book').disabled, false, 'a valid manually selected trip remains usable');
+    assert.equal(ui.pending.length, 1);
+  }
+});
+
+async function completeBooking(ui, result = rideResult()) {
+  const booking = ui.get('book').onclick();
+  const userRequest = ui.pending.at(-1);
+  userRequest.reply({ id: 'u1' });
+  await flush();
+  ui.pending.at(-1).reply(result);
+  await booking;
+}
+
+test('result card shows full ride identity and confirmed backend fare and distance', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const result = { ...rideResult(), id: 'ride-12345678-full-identifier', fare: 43000, distanceKm: 4.75 };
+  await completeBooking(ui, result);
+  assert.equal(ui.get('rideHeading').textContent, 'Đặt xe thành công');
+  assert.equal(ui.get('rideStatus').textContent, 'Đã phân công tài xế');
+  assert.equal(ui.get('driverName').textContent, result.driver.name);
+  assert.equal(ui.get('driverVehicle').textContent, result.driver.vehicle);
+  assert.equal(ui.get('driverPlate').textContent, result.driver.plate);
+  assert.equal(ui.get('rideId').textContent, result.id);
+  assert.equal(ui.get('ridePassenger').textContent, 'Khôi');
+  assert.equal(ui.get('rideFare').textContent, '43.000 ₫', 'confirmed fare is not copied from the estimate');
+  assert.equal(ui.get('rideDistance').textContent, '4,75 km');
+  assert.equal(ui.get('fare').textContent, '28.000 ₫');
+  const count = ui.pending.length;
+  await ui.get('book').onclick();
+  assert.equal(ui.pending.length, count, 'a completed selection cannot be booked again accidentally');
+});
+
+test('payment presentation distinguishes cash, paid demo and unknown status without assuming payment', async () => {
+  for (const [method, status, expected] of [
+    ['cash', 'pay_on_arrival', 'Chưa thanh toán'],
+    ['demo', 'paid', 'Đã thanh toán giả lập'],
+    ['demo', 'pending', 'Chưa xác nhận thanh toán']
+  ]) {
+    const ui = setup();
+    await readyTrip(ui, method);
+    const result = rideResult(method);
+    result.payment.status = status;
+    await completeBooking(ui, result);
+    assert.equal(ui.get('ridePaymentStatus').textContent, expected);
+    assert.equal(ui.get('ridePaymentMethod').textContent, method === 'cash' ? 'Tiền mặt' : 'Thanh toán trực tuyến giả lập');
+    assert.match(ui.get('ridePaymentNote').textContent, method === 'cash' ? /Trả tiền mặt/
+      : status === 'paid' ? /không trừ tiền thật/ : /chưa cung cấp trạng thái/);
+  }
+});
+
+test('new ride clears route and driver, preserves name and payment, and sends no automatic requests', async () => {
+  const ui = setup();
+  await readyTrip(ui, 'demo');
+  await completeBooking(ui, rideResult('demo'));
+  const driver = ui.markers.at(-1);
+  const count = ui.pending.length;
+  ui.get('newRide').onclick();
+  assert.equal(ui.get('ride').hidden, true);
+  assert.equal(ui.get('name').value, 'Khôi');
+  assert.equal(ui.get('method').value, 'demo');
+  for (const kind of ['pickup', 'destination']) {
+    assert.equal(ui.get(kind + 'Search').value, '');
+    assert.equal(ui.get(kind + 'Clear').hidden, true);
+    assert.equal(ui.get(kind + 'Dropdown').hidden, true);
+    assert.match(ui.get(kind + 'Label').textContent, /Chưa chọn/);
+  }
+  assert.ok(ui.mapCalls.removed.includes(driver));
+  assert.equal(ui.get('fare').textContent, '— ₫');
+  assert.equal(ui.get('book').disabled, true);
+  ui.get('newRide').onclick();
+  await ui.advance(1000);
+  assert.equal(ui.pending.length, count);
+  ui.selectTrip();
+  ui.pending.at(-1).reply({ fare: 28000, distanceKm: 2.2 });
+  await flush();
+  assert.equal(ui.get('book').disabled, false);
+  assert.equal(ui.get('book').textContent, 'Xác nhận đặt xe');
+});
+
+test('editing a completed selection hides its result and driver before calculating the new trip', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  await completeBooking(ui);
+  const driver = ui.markers.at(-1);
+  ui.point(10.84, 106.76);
+  assert.equal(ui.get('ride').hidden, true);
+  assert.ok(ui.mapCalls.removed.includes(driver));
+  assert.equal(ui.get('book').disabled, true);
+  ui.pending.at(-1).reply({ fare: 35000, distanceKm: 3 });
+  await flush();
+  assert.equal(ui.get('book').disabled, false);
+});
+
+test('driver text is inserted safely and unknown ride status does not claim the driver is arriving', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const result = rideResult();
+  result.status = 'accepted';
+  result.driver.name = '<img src=x onerror=alert(1)>';
+  result.driver.plate = '<b>59-A1</b>';
+  await completeBooking(ui, result);
+  assert.equal(ui.get('driverName').textContent, result.driver.name);
+  assert.equal(ui.get('driverName').children.length, 0);
+  assert.equal(ui.get('driverPlate').textContent, result.driver.plate);
+  assert.equal(typeof ui.markers.at(-1).popup, 'object', 'Leaflet receives a DOM text container, not an HTML string');
+  assert.match(ui.markers.at(-1).popup.textContent, /<img src=x/);
+  assert.equal(ui.get('rideStatus').textContent, 'Đã ghi nhận chuyến');
+});
+
+test('incomplete or inconsistent ride details cannot display a misleading result card', async () => {
+  for (const mutate of [ride => { ride.distanceKm = -1; }, ride => { ride.driver.lat = 999; },
+    ride => { delete ride.driver.plate; }, ride => { ride.payment.method = 'demo'; }]) {
+    const ui = setup();
+    await readyTrip(ui);
+    const result = rideResult();
+    mutate(result);
+    await completeBooking(ui, result);
+    assert.equal(ui.get('ride').hidden, true);
+    assert.match(ui.get('message').textContent, /chưa được xác nhận/);
+  }
+});
+
+function savedRide(method = 'cash') {
+  return { ...rideResult(method), pickup: { lat: 10.7769, lng: 106.7009 }, destination: { lat: 10.79, lng: 106.71 } };
+}
+
+test('health badge reflects all four backend services, including degraded and invalid responses', async () => {
+  for (const [body, status, expected] of [
+    [{ status: 'ok', services: { user: 'ok', driver: 'ok', payment: 'ok', ride: 'ok' } }, 200, /sẵn sàng \(4\/4/],
+    [{ status: 'degraded', services: { user: 'ok', driver: 'ok', payment: 'unreachable', ride: 'ok' } }, 503, /hạn chế \(3\/4/],
+    [{ status: 'ok', services: {} }, 200, /hạn chế \(0\/4/]
+  ]) {
+    const ui = setup();
+    ui.healthRequests[0].reply(body, status);
+    await flush();
+    assert.match(ui.get('systemBadge').textContent, expected);
+  }
+});
+
+test('successful booking saves its ID and confirmed trip for a full reload', async () => {
+  const persistent = new Map();
+  const ui = setup({ persistent });
+  await readyTrip(ui, 'demo');
+  ui.reverseRequests[0].reply({ results: [pickupPlace] });
+  ui.reverseRequests[1].reply({ results: [place] });
+  await flush();
+  const ride = savedRide('demo');
+  await completeBooking(ui, ride);
+  assert.equal(persistent.get('cloudride_last_ride_id'), ride.id);
+  const reload = setup({ persistent });
+  assert.equal(reload.pending[0].url, '/api/rides/' + encodeURIComponent(ride.id));
+  reload.pending[0].reply(ride);
+  await flush();
+  assert.equal(reload.get('ride').hidden, false);
+  assert.equal(reload.get('ridePassenger').textContent, 'Khôi');
+  assert.equal(reload.get('pickupSearch').value, 'Gần ' + pickupPlace.label);
+  assert.equal(reload.get('ridePaymentStatus').textContent, 'Đã thanh toán giả lập');
+  assert.equal(reload.get('book').disabled, true);
+  assert.equal(reload.pending.length, 1, 'restoring a ride never posts another booking or quote');
+});
+
+test('legacy main ride ID restores without trip metadata and resolves its addresses', async () => {
+  const ride = savedRide();
+  const ui = setup({ persistent: new Map([['cloudride_last_ride_id', ride.id]]) });
+  ui.pending[0].reply(ride);
+  await flush();
+  assert.equal(ui.get('ride').hidden, false);
+  assert.equal(ui.reverseRequests.length, 2);
+  ui.reverseRequests[0].reply({ results: [pickupPlace] });
+  await flush();
+  assert.match(ui.get('rideRoute').textContent, /Điểm đón mẫu/);
+  assert.match(ui.get('rideUpdated').textContent, /khôi phục/);
+});
+
+test('starting a new ride after restoration clears saved identity and prevents another reload restore', async () => {
+  const ride = savedRide();
+  const persistent = new Map([['cloudride_last_ride_id', ride.id]]);
+  const ui = setup({ persistent });
+  ui.pending[0].reply(ride);
+  await flush();
+  ui.get('newRide').onclick();
+  assert.equal(ui.get('ride').hidden, true);
+  assert.equal(persistent.has('cloudride_last_ride_id'), false);
+  const reload = setup({ persistent });
+  assert.equal(reload.pending.length, 0);
+});
+
+test('late address enrichment is saved with the matching completed ride for the next reload', async () => {
+  const persistent = new Map();
+  const ui = setup({ persistent });
+  await readyTrip(ui);
+  await completeBooking(ui, savedRide());
+  ui.reverseRequests[0].reply({ results: [pickupPlace] });
+  ui.reverseRequests[1].reply({ results: [place] });
+  await flush();
+  const stored = JSON.parse(persistent.get('cloudride_last_trip_v1'));
+  assert.equal(stored.labels.pickup, 'Gần ' + pickupPlace.label);
+  assert.equal(stored.labels.destination, 'Gần ' + place.label);
+});
+
+test('late restore cannot replace a new selection even when abort is ignored', async () => {
+  const ride = savedRide();
+  const persistent = new Map([['cloudride_last_ride_id', ride.id]]);
+  const ui = setup({ persistent, respectAbort: false });
+  ui.name('Chuyến mới');
+  ui.point(11, 107);
+  ui.pending[0].reply(ride);
+  await flush();
+  assert.equal(ui.get('ride').hidden, true);
+  assert.equal(ui.get('name').value, 'Chuyến mới');
+  assert.equal(ui.get('pickupLabel').attributes.title, '11.00000, 107.00000');
+  assert.equal(persistent.has('cloudride_last_ride_id'), false);
+});
+
+test('restore keeps the saved ID after network failure but removes a missing or malformed ride', async () => {
+  const ride = savedRide();
+  for (const outcome of ['network', 'missing', 'malformed']) {
+    const persistent = new Map([['cloudride_last_ride_id', ride.id]]);
+    const ui = setup({ persistent });
+    if (outcome === 'network') ui.pending[0].reject(Error('offline'));
+    if (outcome === 'missing') ui.pending[0].reply({ error: 'Không tìm thấy' }, 404);
+    if (outcome === 'malformed') ui.pending[0].reply({ ...ride, pickup: { lat: 999, lng: 0 } });
+    await flush();
+    assert.equal(persistent.has('cloudride_last_ride_id'), outcome === 'network');
+    assert.equal(ui.get('ride').hidden, true);
+  }
+});
+
+test('refresh updates only the current ride and coalesces repeated clicks', async () => {
+  const ui = setup();
+  await readyTrip(ui, 'demo');
+  const ride = savedRide('demo');
+  ride.payment.status = 'pending';
+  await completeBooking(ui, ride);
+  const count = ui.pending.length;
+  const refresh = ui.get('refreshRide').onclick();
+  ui.get('refreshRide').onclick();
+  assert.equal(ui.pending.length, count + 1);
+  assert.equal(ui.get('refreshRide').disabled, true);
+  ui.pending.at(-1).reply(savedRide('demo'));
+  await refresh;
+  assert.equal(ui.get('ridePaymentStatus').textContent, 'Đã thanh toán giả lập');
+  assert.equal(ui.get('refreshRide').disabled, false);
+  assert.match(ui.get('rideUpdated').textContent, /Đã cập nhật/);
+});
+
+test('a late refresh cannot reopen a cleared ride or overwrite a new selection', async () => {
+  const ui = setup({ respectAbort: false });
+  await readyTrip(ui);
+  const ride = savedRide();
+  await completeBooking(ui, ride);
+  const refresh = ui.get('refreshRide').onclick();
+  const pending = ui.pending.at(-1);
+  ui.get('clearPoints').onclick();
+  ui.point(11, 107);
+  pending.reply(ride);
+  await refresh;
+  assert.equal(ui.get('ride').hidden, true);
+  assert.equal(ui.get('pickupLabel').attributes.title, '11.00000, 107.00000');
+});
+
+test('refresh failure or mismatched coordinates preserves the previously confirmed ride', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  await completeBooking(ui, savedRide());
+  for (const response of [{ error: 'missing' }, { ...savedRide(), pickup: { lat: 11, lng: 107 } }]) {
+    const refresh = ui.get('refreshRide').onclick();
+    ui.pending.at(-1).reply(response, response.error ? 404 : 200);
+    await refresh;
+    assert.equal(ui.get('ride').hidden, false);
+    assert.equal(ui.get('refreshRide').disabled, false);
+    assert.match(ui.get('rideUpdated').textContent, /Không tìm thấy|Chưa cập nhật/);
+  }
+});
+
+test('address search and booking remain usable when Leaflet is unavailable', async () => {
+  const ui = setup({ mapAvailable: false });
+  assert.equal(ui.get('mapStatus').hidden, false);
+  assert.equal(ui.get('choosePickup').disabled, true);
+  ui.name('Khôi');
+  for (const [kind, result] of [['pickup', pickupPlace], ['destination', place]]) {
+    ui.searchText(result.name, kind);
+    const search = ui.search(kind);
+    ui.pending.at(-1).reply({ results: [result] });
+    await search;
+    firstResult(ui, kind).onclick();
+  }
+  ui.pending.at(-1).reply({ fare: 28000, distanceKm: 2.2 });
+  await flush();
+  await completeBooking(ui);
+  assert.equal(ui.get('ride').hidden, false);
+  assert.equal(ui.markers.length, 0);
+});
+
+test('identical pickup and destination cancel an earlier quote and never post a new quote', async () => {
+  const ui = setup({ respectAbort: false });
+  ui.name('Khôi');
+  ui.selectTrip();
+  ui.point(10.7769, 106.7009);
+  assert.equal(ui.pending.length, 1);
+  ui.pending[0].reply({ fare: 28000, distanceKm: 2.2 });
+  await flush();
+  assert.equal(ui.get('book').disabled, true);
+  assert.match(ui.get('quoteStatus').textContent, /không được trùng/);
+});
