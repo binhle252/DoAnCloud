@@ -1,4 +1,4 @@
-# Hướng dẫn sử dụng Giao diện đặt xe — CloudRide
+ # Hướng dẫn sử dụng Giao diện đặt xe — CloudRide
 
 Tài liệu phần giao diện người dùng (Phần 1) phục vụ báo cáo và demo đồ án CloudRide.
 
@@ -37,3 +37,4 @@ Tài liệu phần giao diện người dùng (Phần 1) phục vụ báo cáo v
 
 - **Máy tính (Desktop >= 800px):** Bố cục 2 cột (form đặt xe 410px bên trái, bản đồ 510px bên phải), đầy đủ legend và kết quả chuyến.
 - **Điện thoại (Mobile <= 800px):** Bố cục xếp 1 cột, bản đồ hiển thị trước (cao 320px), nút thao tác tự xuống hàng gọn gàng, ô nhập liệu cỡ chữ 16px tránh tự zoom trên trình duyệt di động.
+ 

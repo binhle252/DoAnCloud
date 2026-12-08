@@ -16,7 +16,7 @@ Cổng truy cập duy nhất cho trình duyệt là Gateway (`http://localhost:3
 | `GET` | `/api/drivers/:id` | Driver Service | — | `{ id, name, vehicle, plate, lat, lng }` | `404` (`Không tìm thấy tài xế`) |
 | `POST` | `/api/quote` | Ride Service | `{ pickup: {lat,lng}, destination: {lat,lng} }` | `{ distanceKm, fare }` | `400` nếu tọa độ sai hoặc điểm đón trùng điểm đến |
 | `POST` | `/api/rides` | Ride → User, Driver, Payment | `{ userId, pickup, destination, method }` (`cash` \| `demo`) | `{ id, userId, pickup, destination, driverId, distanceKm, fare, status: "driver_assigned", createdAt, payment, driver }` | `400` (dữ liệu sai), `404` (user không tồn tại), `503` (service nội bộ lỗi) |
-| `GET` | `/api/rides` | Ride → Driver | Tuỳ chọn `?userId=<id>` | Danh sách chuyến xe (mới nhất trước), kèm `driver` | `503` nếu Driver Service lỗi |
+| `GET` | `/api/rides` | Ride → Driver | Bắt buộc `?userId=<id>` | Danh sách chuyến xe của user đó (mới nhất trước), kèm `driver` | `400` nếu thiếu `userId`, `503` nếu Driver Service lỗi |
 | `GET` | `/api/rides/:id` | Ride → Driver | — | Chi tiết chuyến xe kèm `payment` và `driver` | `404` (`Không tìm thấy chuyến đi`) |
 
 ## 2. Quy tắc nghiệp vụ chính

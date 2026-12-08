@@ -61,7 +61,7 @@ Truy cập `http://localhost:30080`. Để thử cơ chế tự phục hồi (*s
 Dự án hỗ trợ tách thành 5 app Heroku độc lập thông qua `Procfile` (`web: node boot.js`) và biến môi trường `SERVICE` (`user`, `driver`, `payment`, `ride`, `gateway`):
 
 - Đặt `DATABASE_URL` cho từng service để tự động lưu dữ liệu vào **PostgreSQL** (ví dụ 4 database riêng trên Neon Free) thay cho tệp JSON trong `data/`.
-- Đặt `INTERNAL_TOKEN` giống nhau trên `payment` và `ride` để khóa truy cập trực tiếp từ bên ngoài vào Payment Service.
+- Đặt `INTERNAL_TOKEN` giống nhau trên cả 5 app (`gateway`, `user`, `driver`, `payment`, `ride`) để Gateway là cổng truy cập duy nhất và khóa mọi truy cập trực tiếp từ bên ngoài vào 4 microservice nội bộ (`403`).
 - Đặt `USER_URL`, `DRIVER_URL`, `PAYMENT_URL`, `RIDE_URL` trỏ tới các app tương ứng (không có dấu `/` cuối).
 
 Xem hướng dẫn lệnh chi tiết cho Docker Compose, Heroku, Neon và nội dung báo cáo tại [Hướng dẫn triển khai & báo cáo (Phần 3)](docs/deploy-report.md).
@@ -85,7 +85,7 @@ Gói Free của Render có thể ngủ sau khi không có truy cập và lần m
 | GET | `/api/drivers/:id` | Xem thông tin một tài xế |
 | POST | `/api/quote` | Ước tính giá với `pickup`, `destination` là `{lat,lng}` |
 | POST | `/api/rides` | Đặt xe với `userId`, `pickup`, `destination`, `method` (`cash` hoặc `demo`) |
-| GET | `/api/rides` | Danh sách chuyến xe đã đặt (hỗ trợ `?userId=...`) |
+| GET | `/api/rides` | Danh sách chuyến xe của một người dùng (bắt buộc `?userId=...`) |
 | GET | `/api/rides/:id` | Xem chuyến xe và tài xế |
 
 Gateway cung cấp `/health`, mỗi service cũng cung cấp `/health` trong mạng nội bộ. Không công khai trực tiếp Payment Service trong gateway.

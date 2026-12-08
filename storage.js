@@ -56,10 +56,11 @@ function createPostgresStore(serviceName, defaultRecords) {
   const connectionString = process.env.DATABASE_URL;
   const needsSsl =
     !/localhost|127\.0\.0\.1/.test(connectionString) && process.env.PGSSLMODE !== 'disable';
+  const rejectUnauthorized = process.env.PGSSLREJECT_UNAUTHORIZED !== 'false';
 
   const pool = new Pool({
     connectionString,
-    ssl: needsSsl ? { rejectUnauthorized: false } : false
+    ssl: needsSsl ? { rejectUnauthorized } : false
   });
 
   const table = `cloudride_${serviceName}`;

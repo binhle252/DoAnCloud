@@ -211,10 +211,19 @@ describe('CloudRide backend & integration tests', () => {
     assert.equal(saved.id, ride.id);
     assert.equal(saved.payment.status, 'paid');
 
+    const [noUserListStatus, noUserListBody] = await request(baseUrl, '/api/rides');
+    assert.equal(noUserListStatus, 400);
+    assert.equal(noUserListBody.error, 'Vui lòng cung cấp userId để tra cứu danh sách chuyến đi');
+
     const [listStatus, userRides] = await request(baseUrl, `/api/rides?userId=${encodeURIComponent(user.id)}`);
     assert.equal(listStatus, 200);
     assert.equal(userRides.length, 1);
     assert.equal(userRides[0].id, ride.id);
+
+    const utf8Name = 'Nguyễn Thị Ơn — Quận 1';
+    const [utf8Status, utf8User] = await request(baseUrl, '/api/users', { name: utf8Name });
+    assert.equal(utf8Status, 200);
+    assert.equal(utf8User.name, utf8Name);
   });
 
   test('đặt xe thanh toán tiền mặt (cash): khớp giá báo và trạng thái pay_on_arrival', async () => {
@@ -446,10 +455,13 @@ describe('CloudRide Heroku boot & internal token security', () => {
     assert.notEqual(badExitCode, 0);
   });
 
-  test('INTERNAL_TOKEN chặn gọi thẳng Payment Service (403) nhưng cho phép Ride gọi nội bộ (200)', async () => {
+  test('INTERNAL_TOKEN chặn gọi thẳng cả 4 service nội bộ (403) nhưng cho phép qua Gateway (200)', async () => {
     const secDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudride-token-'));
     const gwUrl = 'http://localhost:3220';
-    const paymentUrl = 'http://localhost:3223';
+    const userDirectUrl = 'http://localhost:3221';
+    const driverDirectUrl = 'http://localhost:3222';
+    const paymentDirectUrl = 'http://localhost:3223';
+    const rideDirectUrl = 'http://localhost:3224';
     const env = {
       ...process.env,
       DATA_DIR: secDir,
@@ -470,15 +482,36 @@ describe('CloudRide Heroku boot & internal token security', () => {
     try {
       assert.ok(await waitForApiHealth(gwUrl));
 
-      const [directStatus, directBody] = await request(paymentUrl, '/payments', {
+      const [uStatus, uBody] = await request(userDirectUrl, '/users', { name: 'Direct' });
+      assert.equal(uStatus, 403);
+      assert.equal(uBody.error, 'Truy cập bị từ chối (dịch vụ nội bộ)');
+
+      const [dStatus, dBody] = await request(driverDirectUrl, '/drivers');
+      assert.equal(dStatus, 403);
+      assert.equal(dBody.error, 'Truy cập bị từ chối (dịch vụ nội bộ)');
+
+      const [pStatus, pBody] = await request(paymentDirectUrl, '/payments', {
         rideId: 'r-direct',
         amount: 16000,
         method: 'demo'
       });
-      assert.equal(directStatus, 403);
-      assert.equal(directBody.error, 'Truy cập bị từ chối (dịch vụ nội bộ)');
+      assert.equal(pStatus, 403);
+      assert.equal(pBody.error, 'Truy cập bị từ chối (dịch vụ nội bộ)');
 
-      const [, user] = await request(gwUrl, '/api/users', { name: 'Huy' });
+      const [rStatus, rBody] = await request(rideDirectUrl, '/quote', {
+        pickup: { lat: 10.7769, lng: 106.7009 },
+        destination: { lat: 10.79, lng: 106.71 }
+      });
+      assert.equal(rStatus, 403);
+      assert.equal(rBody.error, 'Truy cập bị từ chối (dịch vụ nội bộ)');
+
+      const [gwUserStatus, user] = await request(gwUrl, '/api/users', { name: 'Huy' });
+      assert.equal(gwUserStatus, 200);
+
+      const [gwDriversStatus, drivers] = await request(gwUrl, '/api/drivers');
+      assert.equal(gwDriversStatus, 200);
+      assert.ok(drivers.length >= 2);
+
       const [rideStatus, ride] = await request(gwUrl, '/api/rides', {
         userId: user.id,
         pickup: { lat: 10.7769, lng: 106.7009 },
@@ -487,6 +520,10 @@ describe('CloudRide Heroku boot & internal token security', () => {
       });
       assert.equal(rideStatus, 200);
       assert.equal(ride.payment.status, 'paid');
+
+      const [gwRidesStatus, rides] = await request(gwUrl, `/api/rides?userId=${encodeURIComponent(user.id)}`);
+      assert.equal(gwRidesStatus, 200);
+      assert.equal(rides.length, 1);
     } finally {
       await stopProcessTree(proc);
       fs.rmSync(secDir, { recursive: true, force: true });

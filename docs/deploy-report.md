@@ -30,11 +30,11 @@ flowchart LR
 ```mermaid
 flowchart LR
   Browser["Người dùng (HTTPS)"] --> GW["Heroku: n22dccn070-cloudride-gateway"]
-  GW -->|"USER_URL"| US["Heroku: n22dccn070-cloudride-user"]
-  GW -->|"DRIVER_URL"| DS["Heroku: n22dccn070-cloudride-driver"]
-  GW -->|"RIDE_URL"| RS["Heroku: n22dccn070-cloudride-ride"]
-  RS -->|"USER_URL"| US
-  RS -->|"DRIVER_URL"| DS
+  GW -->|"USER_URL + x-internal-token"| US["Heroku: n22dccn070-cloudride-user"]
+  GW -->|"DRIVER_URL + x-internal-token"| DS["Heroku: n22dccn070-cloudride-driver"]
+  GW -->|"RIDE_URL + x-internal-token"| RS["Heroku: n22dccn070-cloudride-ride"]
+  RS -->|"USER_URL + x-internal-token"| US
+  RS -->|"DRIVER_URL + x-internal-token"| DS
   RS -->|"PAYMENT_URL + x-internal-token"| PS["Heroku: n22dccn070-cloudride-payment"]
 
   US -->|"DATABASE_URL"| UDB[("Neon Postgres: user_db")]
@@ -76,9 +76,10 @@ curl.exe http://localhost:3000/api/health
    ```powershell
    docker compose down
    docker compose up -d
-   curl.exe http://localhost:3000/api/rides
+   # Dùng userId hoặc rideId của chuyến vừa đặt ở bước 1
+   curl.exe "http://localhost:3000/api/rides?userId=<USER_ID>"
    ```
-   *(Phải thấy lại danh sách chuyến đã đặt trước khi `down`.)*
+   *(Phải thấy lại chuyến đã đặt trước khi `down`; nếu gọi `/api/rides` thiếu `userId` sẽ trả `400` để bảo vệ quyền riêng tư tọa độ người dùng.)*
 5. **Lưu log chứng minh giao tiếp Gateway và các service:**
    ```powershell
    docker compose logs gateway
@@ -108,16 +109,19 @@ heroku login
 $apps = "n22dccn070-cloudride-user","n22dccn070-cloudride-driver","n22dccn070-cloudride-payment","n22dccn070-cloudride-ride","n22dccn070-cloudride-gateway"
 foreach ($a in $apps) { heroku create $a }
 
+# Tạo token ngẫu nhiên (KHÔNG commit token thật lên GitHub/báo cáo)
+$token = node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"
+
 # 1. Cấu hình biến môi trường cho 3 service nền (user, driver, payment)
-heroku config:set SERVICE=user DATABASE_URL="<NEON_USER_DB_URL>" -a n22dccn070-cloudride-user
-heroku config:set SERVICE=driver DATABASE_URL="<NEON_DRIVER_DB_URL>" -a n22dccn070-cloudride-driver
-heroku config:set SERVICE=payment DATABASE_URL="<NEON_PAYMENT_DB_URL>" INTERNAL_TOKEN="cloudride-secret-2026" -a n22dccn070-cloudride-payment
+heroku config:set SERVICE=user DATABASE_URL="<NEON_USER_DB_URL>" INTERNAL_TOKEN="$token" -a n22dccn070-cloudride-user
+heroku config:set SERVICE=driver DATABASE_URL="<NEON_DRIVER_DB_URL>" INTERNAL_TOKEN="$token" -a n22dccn070-cloudride-driver
+heroku config:set SERVICE=payment DATABASE_URL="<NEON_PAYMENT_DB_URL>" INTERNAL_TOKEN="$token" -a n22dccn070-cloudride-payment
 
 # 2. Cấu hình cho ride (trỏ tới 3 service trên, không có dấu / cuối)
-heroku config:set SERVICE=ride DATABASE_URL="<NEON_RIDE_DB_URL>" INTERNAL_TOKEN="cloudride-secret-2026" USER_URL="https://n22dccn070-cloudride-user-061470b70e33.herokuapp.com" DRIVER_URL="https://n22dccn070-cloudride-driver-849efd94f8ce.herokuapp.com" PAYMENT_URL="https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com" -a n22dccn070-cloudride-ride
+heroku config:set SERVICE=ride DATABASE_URL="<NEON_RIDE_DB_URL>" INTERNAL_TOKEN="$token" USER_URL="https://n22dccn070-cloudride-user-061470b70e33.herokuapp.com" DRIVER_URL="https://n22dccn070-cloudride-driver-849efd94f8ce.herokuapp.com" PAYMENT_URL="https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com" -a n22dccn070-cloudride-ride
 
-# 3. Cấu hình cho gateway (trỏ tới cả 4 service)
-heroku config:set SERVICE=gateway USER_URL="https://n22dccn070-cloudride-user-061470b70e33.herokuapp.com" DRIVER_URL="https://n22dccn070-cloudride-driver-849efd94f8ce.herokuapp.com" PAYMENT_URL="https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com" RIDE_URL="https://n22dccn070-cloudride-ride-1b1aea4d76a5.herokuapp.com" -a n22dccn070-cloudride-gateway
+# 3. Cấu hình cho gateway (trỏ tới cả 4 service và mang cùng INTERNAL_TOKEN)
+heroku config:set SERVICE=gateway INTERNAL_TOKEN="$token" USER_URL="https://n22dccn070-cloudride-user-061470b70e33.herokuapp.com" DRIVER_URL="https://n22dccn070-cloudride-driver-849efd94f8ce.herokuapp.com" PAYMENT_URL="https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com" RIDE_URL="https://n22dccn070-cloudride-ride-1b1aea4d76a5.herokuapp.com" -a n22dccn070-cloudride-gateway
 ```
 
 ### Bước 3.3. Gắn git remote và deploy theo thứ tự `user, driver, payment -> ride -> gateway`
@@ -150,7 +154,8 @@ curl.exe https://n22dccn070-cloudride-ride-1b1aea4d76a5.herokuapp.com/health
 # Kiểm tra Gateway tổng hợp: status=ok, 4/4 services ok, storage=postgres
 curl.exe https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com/api/health
 
-# Chứng minh Payment bị chặn truy cập trực tiếp (403 vì thiếu INTERNAL_TOKEN)
+# Chứng minh cả 4 service nội bộ bị chặn truy cập trực tiếp (403 vì thiếu INTERNAL_TOKEN)
+curl.exe -i https://n22dccn070-cloudride-driver-849efd94f8ce.herokuapp.com/drivers
 curl.exe --% -i -X POST https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com/payments -H "Content-Type: application/json" -d "{\"rideId\":\"r1\",\"amount\":16000,\"method\":\"demo\"}"
 
 # Thử tắt riêng payment trên Cloud -> Gateway báo 503 degraded, sau đó bật lại
@@ -186,15 +191,17 @@ curl.exe https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com/api/hea
 
 ### 4.1. So sánh mô hình dịch vụ & công nghệ ảo hóa
 - **IaaS vs PaaS:** Với mô hình **IaaS** (như Azure VM ở Lab 4), nhóm phải tự cài hệ điều hành, Node.js, cấu hình tường lửa, reverse proxy và giữ tiến trình chạy nền. Với mô hình **PaaS** (như Heroku ở Lab 7, 11), nhà cung cấp quản lý sẵn hạ tầng, hệ điều hành, buildpack, định tuyến HTTPS và biến môi trường (`PORT`, `config:set`), nhóm chỉ tập trung vào mã nguồn và cấu hình kết nối giữa các service.
-- **Container vs Máy ảo (VM):** Máy ảo mô phỏng cả phần cứng và chạy riêng một hệ điều hành khách (Guest OS) nên tốn RAM/CPU và khởi động chậm. Container (Docker) dùng chung nhân (kernel) của hệ điều hành máy chủ, đóng gói gọn mã nguồn và thư viện (`node:22-alpine`), khởi động tính bằng giây và đảm bảo chạy đồng nhất giữa máy lập trình với môi trường triển khai.
-- **Phân giải dịch vụ (Service Discovery):** Trong **Docker Compose**, 4 microservice chỉ giao tiếp qua DNS nội bộ (`http://user:3001`, `http://payment:3003`), chỉ duy nhất `gateway` mở cổng `3000`. Khi đưa lên **PaaS công khai** (5 app Heroku riêng), mỗi app có tên miền `https://*.herokuapp.com` độc lập và liên lạc với nhau qua biến môi trường (`USER_URL`, `DRIVER_URL`, `PAYMENT_URL`, `RIDE_URL`).
-- **Database per service:** Mỗi microservice sở hữu dữ liệu riêng (`cloudride_user`, `cloudride_driver`, `cloudride_payment`, `cloudride_ride` trên 4 database Neon PostgreSQL khi chạy Cloud, hoặc 4 Docker volume tách biệt khi chạy local), không dùng chung bảng hay khóa ngoại xuyên service.
+- **Container vs Máy ảo (VM) & Đóng gói bảo mật:** Máy ảo mô phỏng cả phần cứng và chạy riêng một hệ điều hành khách (Guest OS) nên tốn RAM/CPU và khởi động chậm. Container (Docker) dùng chung nhân (kernel) của hệ điều hành máy chủ, đóng gói gọn mã nguồn và thư viện (`node:22-alpine`), khởi động tính bằng giây. Image của dự án chạy dưới tài khoản không đặc quyền **`USER node`** (tránh chạy `root` trong container) và tái sử dụng cùng một base image cho cả 5 service để đơn giản hóa quy trình build/triển khai (đánh đổi nhẹ về kích thước so với tách 5 image riêng).
+- **Phân giải dịch vụ (Service Discovery):** Trong **Docker Compose** và **Kubernetes**, 4 microservice chỉ giao tiếp qua DNS nội bộ (`http://user:3001` hoặc `http://user-service:3001`), chỉ duy nhất `gateway` mở cổng ra ngoài. Khi đưa lên **PaaS công khai** (5 app Heroku riêng), mỗi app có tên miền `https://*.herokuapp.com` độc lập và liên lạc với nhau qua biến môi trường (`USER_URL`, `DRIVER_URL`, `PAYMENT_URL`, `RIDE_URL`).
+- **Database per service:** Mỗi microservice sở hữu dữ liệu riêng (`cloudride_user`, `cloudride_driver`, `cloudride_payment`, `cloudride_ride` trên 4 database Neon PostgreSQL khi chạy Cloud, 4 Docker volume khi chạy Compose, hoặc 4 PersistentVolumeClaim `user-pvc`, `driver-pvc`, `payment-pvc`, `ride-pvc` trên Kubernetes), không dùng chung bảng hay khóa ngoại xuyên service.
+- **CI/CD với GitHub Actions:** Workflow `.github/workflows/ci.yml` chạy **CI** (`node --check`, `npm test` 11/11, `docker build`) trên mỗi Pull Request vào `main`, và chạy **CD** tự động đăng nhập và đẩy Docker image (`:latest` và `:<sha>`) lên GitHub Container Registry (`ghcr.io`) khi merge/push vào nhánh `main`.
 
 ### 4.2. An toàn, thách thức Cloud & giới hạn bản demo
-- **Bảo vệ dịch vụ nội bộ trên PaaS:** Do Heroku gán URL công khai cho từng app, `Payment Service` có nguy cơ bị gọi thẳng từ bên ngoài. Hệ thống khắc phục bước đầu bằng khóa chia sẻ `INTERNAL_TOKEN` qua header `x-internal-token` (trả `403` nếu gọi trực tiếp thiếu khóa); ở môi trường sản xuất thực tế cần đặt các service nội bộ trong **Private Space / VPC** và chỉ mở Gateway ra Internet.
-- **Tính bền vững dữ liệu (Ephemeral Filesystem):** Hệ thống tệp của dyno trên PaaS bị xóa mỗi lần restart/deploy lại. Việc tách lưu trữ sang **Neon PostgreSQL** thông qua `DATABASE_URL` đảm bảo dữ liệu người dùng và chuyến đi vẫn còn nguyên ngay cả khi tắt dyno (`web=0`) rồi bật lại (`web=1`).
-- **Xác thực người dùng & khả năng mở rộng:** Bản demo hiện chưa có đăng nhập/JWT để người dùng mới đặt xe nhanh khi thuyết trình; môi trường thực tế cần bổ sung xác thực tại Gateway, rate-limit và hàng đợi thông điệp bất đồng bộ.
-- **Phạm vi dữ liệu mô phỏng:** Vị trí tài xế là dữ liệu mẫu tĩnh, quãng đường là ước tính (`1,25 × đường chim bay`, tối thiểu `0,5 km`) và thanh toán trực tuyến là giả lập (không phát sinh giao dịch tiền thật).
+- **Bảo vệ toàn bộ dịch vụ nội bộ trên PaaS:** Vì Heroku cấp URL công khai cho cả `user`, `driver`, `payment` và `ride`, nếu chỉ chặn mỗi `payment` thì người ngoài vẫn có thể gọi thẳng vào `ride` hoặc `user`. Hệ thống đã áp dụng khóa chia sẻ `INTERNAL_TOKEN` (header `x-internal-token`) từ Gateway tới **tất cả 4 service** (mọi request trực tiếp không qua Gateway đều trả `403`, chỉ trừ `/health`). Trong môi trường sản xuất thực tế cần kết hợp thêm **Private Space / VPC** và mTLS.
+- **Bảo mật kết nối SSL tới cơ sở dữ liệu:** Kết nối PostgreSQL tới Neon sử dụng TLS và bật xác minh chứng chỉ mặc định (`rejectUnauthorized: true` trong `storage.js`) để chống tấn công trung gian (MITM).
+- **Quyền riêng tư dữ liệu chuyến đi:** API `GET /api/rides` bắt buộc truyền tham số `?userId=<id>` (thiếu sẽ trả `400`), tránh trả về toàn bộ tọa độ điểm đón/đến của mọi người dùng khác.
+- **Tính bền vững dữ liệu (Ephemeral Filesystem):** Hệ thống tệp của dyno trên PaaS bị xóa mỗi lần restart/deploy lại. Việc tách lưu trữ sang **Neon PostgreSQL** thông qua `DATABASE_URL` đảm bảo dữ liệu người dùng và chuyến đi vẫn còn nguyên ngay cả khi tắt dyno (`web=0`) rồi bật lại (`web=1`). Trên Kubernetes, dữ liệu dùng **PersistentVolumeClaim (`ReadWriteOnce`)** thay cho `emptyDir` nên khi Pod chết và self-healing, dữ liệu vẫn được giữ nguyên.
+- **Xác thực người dùng & phạm vi mô phỏng:** Bản demo hiện chưa có đăng nhập/JWT để người dùng mới đặt xe nhanh khi thuyết trình; môi trường thực tế cần bổ sung xác thực tại Gateway và rate-limit. Vị trí tài xế là dữ liệu mẫu tĩnh, quãng đường là ước tính (`1,25 × đường chim bay`, tối thiểu `0,5 km`) và thanh toán trực tuyến là giả lập.
 
 ### 4.3. Bảng tổng hợp bằng chứng nghiệm thu (điền link & ảnh sau khi chạy)
 
@@ -202,13 +209,13 @@ curl.exe https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com/api/hea
 |---|---|---|---|
 | Docker Compose clone sạch | `docker compose up --build -d` & `docker compose ps` | 5/5 container `healthy`, chỉ `gateway` mở `:3000` | *(chèn ảnh)* |
 | Docker cô lập lỗi `payment` | `docker compose stop payment` + đặt xe | `/api/health` trả `503 degraded`, đặt xe báo lỗi rõ | *(chèn ảnh)* |
-| Docker bền vững dữ liệu | `docker compose down` → `up -d` → `GET /api/rides` | Dữ liệu chuyến đi trước đó vẫn còn | *(chèn ảnh)* |
+| Docker bền vững dữ liệu | `docker compose down` → `up -d` → `GET /api/rides?userId=<USER_ID>` | Dữ liệu chuyến đi của user trước đó vẫn còn | *(chèn ảnh)* |
 | Cloud Heroku + Neon | `GET https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com/api/health` | `200 OK`, `4/4 ok`, `storage: "postgres"` | *(chèn ảnh + URL)* |
-| Chặn gọi thẳng `payment` | `POST https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com/payments` | `403 Truy cập bị từ chối` | *(chèn ảnh)* |
+| Chặn gọi thẳng service nội bộ | Gọi trực tiếp `driver` / `payment` / `ride` / `user` thiếu token | Trả `403 Truy cập bị từ chối` | *(chèn ảnh)* |
 | Đặt xe `cash` & `demo` trên Cloud | Mở web Heroku trên máy tính & điện thoại | Đặt thành công cả 2 phương thức, log ở `heroku logs --tail` | *(chèn ảnh)* |
-| CI GitHub Actions | Push / PR vào `main` trên GitHub | Job `test` (11/11) và `docker-build` xanh | *(chèn ảnh)* |
-| Kubernetes (`k8s/`) | `kubectl apply -f k8s/` & `kubectl get pods / svc` | 5 Pod `Running`, NodePort `:30080` chạy đặt xe bình thường | *(chèn ảnh)* |
-| Kubernetes Self-healing | `kubectl delete pod -l app=payment` | Deployment tự tạo lại Pod `payment` mới ở trạng thái `Running` | *(chèn ảnh)* |
+| CI/CD GitHub Actions | PR vào `main` / Push merge vào `main` | PR chạy `test` + `docker-build`; merge vào `main` đẩy image lên `ghcr.io` | *(chèn ảnh)* |
+| Kubernetes (`k8s/`) | `kubectl apply -f k8s/` & `kubectl get pods,pvc,svc` | 5 Pod `Running`, 4 PVC `Bound`, `4/4 ok` | *(chèn ảnh)* |
+| Kubernetes Self-healing + PVC | Tạo user → `kubectl delete pod -l app=user` → tra lại user | Pod `user` tự tạo lại `Running` và dữ liệu user vẫn còn | *(chèn ảnh)* |
 
 ---
 
@@ -216,8 +223,9 @@ curl.exe https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com/api/hea
 
 ### 5.1. Ý nghĩa 4 đối tượng Kubernetes sử dụng (nội dung giải thích khi vấn đáp)
 - **ConfigMap (`cloudride-config` trong [k8s/01-configmap.yaml](../k8s/01-configmap.yaml)):** Tách cấu hình `USER_URL`, `DRIVER_URL`, `PAYMENT_URL`, `RIDE_URL`, `DATA_DIR` ra khỏi Docker image; khi đổi cấu hình không cần build lại image.
-- **Deployment (`user`, `driver`, `payment`, `ride`, `gateway`):** Duy trì số lượng Pod mong muốn (`replicas: 1`, trạng thái mong muốn *desired state*). Khi một Pod gặp sự cố hoặc bị xóa, Deployment tự động tạo Pod mới thay thế (**self-healing**) và kiểm tra sức khỏe qua `readinessProbe` / `livenessProbe` tại `/health`.
-- **Service `ClusterIP` (`user-service`, `driver-service`, `payment-service`, `ride-service`):** Mở cổng nội bộ trong cluster thông qua `selector: app=...`, giữ kín các microservice backend (đặc biệt là `payment-service`).
+- **PersistentVolumeClaim (`user-pvc`, `driver-pvc`, `payment-pvc`, `ride-pvc`):** Cấp lưu trữ bền vững `ReadWriteOnce` gắn vào `/data` cho từng microservice, giúp giữ nguyên dữ liệu khi Pod khởi động lại hoặc self-healing (thay cho `emptyDir`).
+- **Deployment (`user`, `driver`, `payment`, `ride`, `gateway`):** Chạy với `securityContext` không đặc quyền (`runAsNonRoot: true`, `runAsUser: 1000`, `fsGroup: 1000`), duy trì `replicas: 1` (*desired state*), tự tạo lại Pod khi gặp sự cố (**self-healing**) và kiểm tra sức khỏe qua `readinessProbe` / `livenessProbe` tại `/health`.
+- **Service `ClusterIP` (`user-service`, `driver-service`, `payment-service`, `ride-service`):** Mở cổng nội bộ trong cluster thông qua `selector: app=...`, giữ kín các microservice backend.
 - **Service `NodePort` (`gateway-service`):** Chỉ công khai duy nhất API Gateway ra ngoài qua cổng `30080` (`http://localhost:30080`).
 
 ### 5.2. Các bước chạy & chụp bằng chứng trên Docker Desktop Kubernetes
@@ -227,19 +235,21 @@ curl.exe https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com/api/hea
    ```powershell
    docker build -t cloudride:local .
    kubectl apply -f k8s/
-   kubectl get pods -o wide
+   kubectl get pods,pvc -o wide
    kubectl get svc
    kubectl describe configmap cloudride-config
    ```
-3. Kiểm tra hệ thống qua NodePort `:30080`:
+3. Kiểm tra hệ thống trong cluster (hoặc mở qua `kubectl port-forward svc/gateway-service 30080:3000` ở `http://localhost:30080`):
    ```powershell
-   curl.exe http://localhost:30080/api/health
+   kubectl exec deploy/gateway -- node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>r.text()).then(console.log)"
    ```
-   *(Hoặc mở `http://localhost:30080` trên trình duyệt và chụp màn hình.)*
-4. **Demo Self-healing (Lab 5):** Xóa thử Pod `payment` và xem Kubernetes tự động dựng lại Pod mới thay thế:
+4. **Demo Self-healing vẫn giữ dữ liệu nhờ PVC (Lab 5):** Tạo một user qua Gateway, xóa Pod `user`, đợi Pod mới `1/1 Running` rồi kiểm tra lại user đó vẫn còn:
    ```powershell
-   kubectl delete pod -l app=payment
+   kubectl exec deploy/gateway -- node -e "fetch('http://127.0.0.1:3000/api/users',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:'K8s PVC Test'})}).then(r=>r.text()).then(console.log)"
+   kubectl delete pod -l app=user
    kubectl get pods
+   # Sau khi pod user mới Running, kiểm tra lại user theo <USER_ID> vừa in ra:
+   kubectl exec deploy/gateway -- node -e "fetch('http://127.0.0.1:3000/api/users/<USER_ID>').then(r=>r.text()).then(console.log)"
    ```
 5. Dọn dẹp sau khi chụp ảnh xong:
    ```powershell

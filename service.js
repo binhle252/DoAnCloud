@@ -115,14 +115,17 @@ function parseJsonBody(raw) {
 }
 
 async function readBody(req) {
-  let raw = '';
+  const chunks = [];
+  let total = 0;
   for await (const chunk of req) {
-    raw += chunk;
-    if (raw.length > MAX_BODY_BYTES) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_BODY_BYTES) {
       throw new HttpError(413, 'Dữ liệu quá lớn');
     }
+    chunks.push(buf);
   }
-  return raw;
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 function sendJson(res, status, data) {
@@ -151,7 +154,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    if (name === 'payment' && INTERNAL_TOKEN && req.headers['x-internal-token'] !== INTERNAL_TOKEN) {
+    if (INTERNAL_TOKEN && req.headers['x-internal-token'] !== INTERNAL_TOKEN) {
       throw new HttpError(403, 'Truy cập bị từ chối (dịch vụ nội bộ)');
     }
 
@@ -265,8 +268,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (name === 'ride' && req.method === 'GET' && u.pathname === '/rides') {
-      const userId = u.searchParams.get('userId');
-      const list = userId ? await store.filterByField('userId', userId) : await store.list();
+      const userId = (u.searchParams.get('userId') || '').trim();
+      if (!userId) {
+        throw new HttpError(400, 'Vui lòng cung cấp userId để tra cứu danh sách chuyến đi');
+      }
+      const list = await store.filterByField('userId', userId);
       const drivers = await call('driver', '/drivers');
       const driverById = new Map(drivers.map(d => [d.id, d]));
       const enriched = [...list]

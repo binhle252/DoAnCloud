@@ -5,6 +5,7 @@ const path = require('node:path');
 const MAX_BODY_BYTES = 10000;
 const HEALTH_TIMEOUT_MS = Number(process.env.HEALTH_TIMEOUT_MS || 10000);
 const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 15000);
+const INTERNAL_TOKEN = (process.env.INTERNAL_TOKEN || '').trim();
 
 const cleanUrl = (val, fallback) => (val || fallback).trim().replace(/\/+$/, '');
 
@@ -41,14 +42,17 @@ function sendJson(res, status, data) {
 }
 
 async function readBody(req) {
-  let raw = '';
+  const chunks = [];
+  let total = 0;
   for await (const chunk of req) {
-    raw += chunk;
-    if (raw.length > MAX_BODY_BYTES) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_BODY_BYTES) {
       throw new GatewayError(413, 'Dữ liệu quá lớn');
     }
+    chunks.push(buf);
   }
-  return raw;
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 async function checkServicesHealth() {
@@ -106,11 +110,16 @@ const server = http.createServer(async (req, res) => {
       }
 
       const raw = ['GET', 'HEAD'].includes(req.method) ? '' : await readBody(req);
+      const headers = { 'content-type': 'application/json' };
+      if (INTERNAL_TOKEN) {
+        headers['x-internal-token'] = INTERNAL_TOKEN;
+      }
+
       let upstream;
       try {
         upstream = await fetch(base + u.pathname.slice(4) + u.search, {
           method: req.method,
-          headers: { 'content-type': 'application/json' },
+          headers,
           body: ['GET', 'HEAD'].includes(req.method) ? undefined : raw,
           signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)
         });
