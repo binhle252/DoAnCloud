@@ -10,6 +10,8 @@ Cổng truy cập duy nhất cho trình duyệt là Gateway (`http://localhost:3
 |---|---|---|---|---|---|
 | `GET` | `/health` | Gateway | — | `{ service: "gateway", status: "ok" }` | — |
 | `GET` | `/api/health` | Gateway → 4 services | — | `{ status: "ok", gateway: "ok", services: { user, driver, payment, ride } }` | `503` khi có service chưa sẵn sàng |
+| `GET` | `/api/places` | Gateway → Photon | `q` từ 2–160 ký tự; `lat`, `lng` ưu tiên tùy chọn | `{ results: [{name,address,label,lat,lng}] }` | `400` đầu vào sai, `429` quá nhiều lượt tra cứu, `502/504` nguồn gián đoạn |
+| `GET` | `/api/places/reverse` | Gateway → Photon | `lat`, `lng` hợp lệ | `{ results: [...] }`, có thể trống; kết quả có mức gần đúng | `400` tọa độ sai, `429` hàng đợi đầy, `502/504` nguồn gián đoạn |
 | `POST` | `/api/users` | User Service | `{ "name": "An" }` | `{ id, name }` | `400` nếu tên rỗng, quá 80 ký tự hoặc JSON sai |
 | `GET` | `/api/users/:id` | User Service | — | `{ id, name }` | `404` (`Không tìm thấy người dùng`) |
 | `GET` | `/api/drivers` | Driver Service | — | Danh sách tài xế mẫu `[ { id, name, vehicle, plate, lat, lng } ]` | — |
@@ -20,6 +22,8 @@ Cổng truy cập duy nhất cho trình duyệt là Gateway (`http://localhost:3
 | `GET` | `/api/rides/:id` | Ride → Driver | — | Chi tiết chuyến xe kèm `payment` và `driver` | `404` (`Không tìm thấy chuyến đi`) |
 
 ## 2. Quy tắc nghiệp vụ chính
+
+- **Tra địa điểm:** Hai route địa điểm chỉ nhận GET (`405` với phương thức khác). Photon miễn phí không cần API key; dùng chung giới hạn một lượt gọi nguồn mỗi giây và cache tại Gateway. Tra ngược mở rộng 100 m → 1 km → khu vực 5 km khi thiếu dữ liệu, không đổi tọa độ ghim. Không lưu địa chỉ vào bản ghi chuyến ở backend; frontend giữ nhãn để trình bày và khôi phục cục bộ.
 
 - **Khoảng cách ước tính:** `max(0.5, đường_chim_bay_Haversine(pickup, destination) * 1.25)` (làm tròn 2 chữ số thập phân).
 - **Công thức giá:** `12.000đ + 7.000đ/km`, làm tròn lên bội số `1.000đ`.

@@ -1,6 +1,8 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { createPlaceSearch } = require('./places');
+const searchPlaces = createPlaceSearch();
 
 const MAX_BODY_BYTES = 10000;
 const HEALTH_TIMEOUT_MS = Number(process.env.HEALTH_TIMEOUT_MS || 10000);
@@ -100,6 +102,30 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/health' && req.method === 'GET') {
       const health = await checkServicesHealth();
       return sendJson(res, health.status === 'ok' ? 200 : 503, health);
+    }
+
+    if (['/api/places', '/api/places/reverse'].includes(u.pathname)) {
+      if (req.method !== 'GET') {
+        res.setHeader('allow', 'GET');
+        return sendJson(res, 405, { error: 'Chỉ hỗ trợ tra cứu địa điểm bằng GET' });
+      }
+      const controller = new AbortController();
+      const onClose = () => controller.abort();
+      res.once('close', onClose);
+      try {
+        const result = u.pathname === '/api/places/reverse'
+          ? await searchPlaces.reverse(u.searchParams, { signal: controller.signal })
+          : await searchPlaces(u.searchParams, { signal: controller.signal, queued: true });
+        if (!res.destroyed) sendJson(res, 200, result);
+      } catch (error) {
+        if (!res.destroyed) {
+          if (error.status === 429) res.setHeader('retry-after', '1');
+          sendJson(res, error.status || 502, { error: error.message });
+        }
+      } finally {
+        res.removeListener('close', onClose);
+      }
+      return;
     }
 
     if (u.pathname.startsWith('/api/')) {

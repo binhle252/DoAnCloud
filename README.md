@@ -1,6 +1,6 @@
 # CloudRide — đồ án Cloud Computing
 
-Ứng dụng web đặt xe minh họa kiến trúc microservices. Người dùng chọn điểm đón và điểm đến trên bản đồ, xem giá, đặt xe, xem vị trí tài xế và chọn thanh toán tiền mặt hoặc thanh toán trực tuyến **giả lập**. Không phát sinh giao dịch tiền thật.
+Ứng dụng web đặt xe minh họa kiến trúc microservices. Người dùng nhập tên/địa chỉ để chọn điểm đón và điểm đến từ gợi ý hoặc chọn trên bản đồ, xem giá, đặt xe, xem vị trí tài xế và chọn thanh toán tiền mặt hoặc thanh toán trực tuyến **giả lập**. Không phát sinh giao dịch tiền thật.
 
 ## Kiến trúc
 
@@ -80,6 +80,8 @@ Gói Free của Render có thể ngủ sau khi không có truy cập và lần m
 |---|---|---|
 | GET | `/api/health` | Kiểm tra Gateway và trạng thái 4 service (`user`, `driver`, `payment`, `ride`) |
 | POST | `/api/users` | Tạo người dùng demo, body `{ "name": "An" }` |
+| GET | `/api/places?q=...&lat=...&lng=...` | Gợi ý tên/địa chỉ tại Việt Nam; tọa độ ưu tiên là tùy chọn |
+| GET | `/api/places/reverse?lat=...&lng=...` | Tra địa chỉ gần ghim; giữ nguyên tọa độ đã chọn |
 | GET | `/api/users/:id` | Xem thông tin người dùng |
 | GET | `/api/drivers` | Danh sách tài xế mẫu |
 | GET | `/api/drivers/:id` | Xem thông tin một tài xế |
@@ -95,3 +97,19 @@ Gateway cung cấp `/health`, mỗi service cũng cung cấp `/health` trong m�
 - [Hướng dẫn sử dụng giao diện (Phần 1)](docs/frontend-guide.md)
 - [Bảng API & sơ đồ trình tự đặt xe (Phần 2)](docs/backend-api.md)
 - [Hướng dẫn triển khai Docker, Heroku + Neon & báo cáo (Phần 3)](docs/deploy-report.md)
+
+## Tích hợp giao diện Khôi với main
+
+Bản tích hợp dựa trên main `12a56a7`, giữ backend, lưu trữ JSON/PostgreSQL, health check, Docker, Kubernetes và cấu hình Cloud của bản chung. Gateway bổ sung hai API địa điểm bên cạnh các route hiện có; Dockerfile đóng gói cả `places.js`.
+
+- Nhập từ 2 ký tự để xem gợi ý cho cả điểm đón và điểm đến. Hẹn giờ tìm là 1 ms, dùng lại gợi ý trong bộ nhớ và hủy truy vấn cũ; vẫn phải chọn một kết quả cụ thể trước khi đặt. Đây không phải cam kết nhận kết quả sau 1 ms.
+- Tra cứu dùng Photon/OpenStreetMap miễn phí, không cần API key. Truy vấn mới phụ thuộc Internet và dữ liệu nguồn; máy chủ demo không bảo đảm tốc độ như Google. Gateway dùng bộ nhớ đệm 10 phút/100 truy vấn và một lượt gọi nguồn mỗi giây, dùng chung cho tìm tên và tra địa chỉ. Trình duyệt lưu gợi ý trong phiên tối đa 5 phút/50 truy vấn. Có thể cấu hình `GEOCODER_URL` ở Gateway để dùng máy chủ Photon tương thích khác.
+- Địa chỉ tra từ tọa độ có thể là địa chỉ tham khảo/khu vực lân cận; app ghi chú và giữ nguyên ghim. Khi không tải được thư viện bản đồ, nhập và chọn hai địa điểm vẫn dùng được.
+- Chỉ đặt sau khi báo giá thành công. Đổi điểm hủy báo giá cũ; lỗi tính giá có nút **Tính lại giá**. Form bị khóa khi đang gửi đặt xe, giữ đúng thông tin đã xác nhận và tránh bấm trùng sau thành công.
+- Tính giá, đặt xe, khôi phục và kiểm tra trạng thái chờ tối đa 20 giây trên frontend, dài hơn `UPSTREAM_TIMEOUT_MS=15000` mặc định của Gateway. Nếu tăng timeout Gateway trên Cloud, cần điều chỉnh frontend tương ứng. Không tự gửi lại POST đặt xe khi mất phản hồi; gửi lại vẫn có thể tạo thêm chuyến vì backend chưa có idempotency.
+- Thẻ kết quả có mã chuyến đầy đủ, giá thực tế, hành khách, địa chỉ và trạng thái thanh toán thật từ phản hồi. Có thể **Kiểm tra lại trạng thái** và **Đặt chuyến khác**. Tải lại trang khôi phục chuyến gần nhất từ máy chủ bằng ID lưu trong trình duyệt; tương thích cả ID do giao diện main cũ lưu. Tên và nhãn địa chỉ của bản mới được lưu cục bộ để khôi phục. Xóa điểm hoặc sửa hành trình bỏ thông tin khôi phục trên máy, không hủy/xóa chuyến trên backend.
+- Health hiển thị trạng thái thực của 4 service khi tải trang. Bố cục một cột ở màn hình không quá 1050 px; gợi ý hỗ trợ phím mũi tên, Enter và Esc.
+
+Chạy `npm ci` rồi `npm test` để kiểm tra cả backend, Gateway địa điểm và frontend. Kiểm thử địa điểm dùng dữ liệu mô phỏng, không phụ thuộc máy chủ Photon thật. Kiểm thử backend dùng các dải cổng riêng 3190–3234; không chạy hai bộ kiểm thử tích hợp đồng thời trên cùng máy. Docker Desktop cần có engine đang chạy trước khi build hoặc chạy Compose.
+
+Gói bàn giao cũ dựa trên `1345a57` không áp dụng trực tiếp lên main mới. Khi bàn giao bản này, tạo bản vá từ main `12a56a7` hoặc commit các thay đổi trên nhánh tích hợp; không chép đè backend và cấu hình triển khai bằng snapshot cũ.

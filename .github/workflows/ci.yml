@@ -28,9 +28,13 @@ jobs:
           node --check storage.js
           node --check start.js
           node --check gateway.js
+          node --check places.js
           node --check service.js
           node --check public/app.js
           node --check test/integration.test.js
+          node --check test/gateway-places.test.js
+          node --check test/frontend-quote.test.js
+          node --check test/places.test.js
 
       - name: Run integration tests
         run: npm test
