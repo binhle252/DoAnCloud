@@ -24,6 +24,7 @@ jobs:
 
       - name: Check JavaScript syntax
         run: |
+          node --check auth.js
           node --check boot.js
           node --check storage.js
           node --check start.js
@@ -31,7 +32,10 @@ jobs:
           node --check places.js
           node --check service.js
           node --check public/app.js
+          node --check public/portal.js
           node --check test/integration.test.js
+          node --check test/lifecycle-auth.test.js
+          node --check test/hardening.test.js
           node --check test/gateway-places.test.js
           node --check test/frontend-quote.test.js
           node --check test/places.test.js

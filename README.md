@@ -1,115 +1,136 @@
-# CloudRide — đồ án Cloud Computing
+# CloudRide — Đồ án Điện toán đám mây (Nhóm 8)
 
-Ứng dụng web đặt xe minh họa kiến trúc microservices. Người dùng nhập tên/địa chỉ để chọn điểm đón và điểm đến từ gợi ý hoặc chọn trên bản đồ, xem giá, đặt xe, xem vị trí tài xế và chọn thanh toán tiền mặt hoặc thanh toán trực tuyến **giả lập**. Không phát sinh giao dịch tiền thật.
+Ứng dụng web đặt xe minh họa kiến trúc **Microservices** viết bằng Node.js thuần. Người dùng nhập tên/địa chỉ để chọn điểm đón và điểm đến từ gợi ý Photon/OpenStreetMap hoặc ghim trên bản đồ Leaflet, xem giá ước tính từ máy chủ, đặt xe, theo dõi tài xế và chọn thanh toán tiền mặt hoặc thanh toán trực tuyến **giả lập**. Hệ thống không phát sinh giao dịch tiền thật.
 
-## Kiến trúc
+## Kiến trúc hệ thống
 
 ```mermaid
 flowchart LR
-  Browser --> Gateway
-  Gateway --> User[User Service]
-  Gateway --> Ride[Ride Service]
-  Gateway --> Driver[Driver Service]
+  Browser["Trình duyệt"] --> Gateway["API Gateway (:3000)"]
+  Gateway --> User["User Service (:3001)"]
+  Gateway --> Ride["Ride Service (:3004)"]
+  Gateway --> Driver["Driver Service (:3002)"]
   Ride --> User
   Ride --> Driver
-  Ride --> Payment[Payment Service]
-  User --> UD[(User data)]
-  Ride --> RD[(Ride data)]
-  Driver --> DD[(Driver data)]
-  Payment --> PD[(Payment data)]
+  Ride --> Payment["Payment Service (:3003, ẩn)"]
+  User --> UD[("User data")]
+  Ride --> RD[("Ride data")]
+  Driver --> DD[("Driver data")]
+  Payment --> PD[("Payment data")]
 ```
 
-Mỗi service là một tiến trình HTTP độc lập và có tệp dữ liệu riêng. Trong Docker Compose, các service chạy trong container riêng với volume riêng; gateway là cổng truy cập duy nhất. Ride Service gọi User, Driver và Payment qua HTTP. Đây là bản demo học tập, chưa có đăng nhập, bảo mật API, hàng đợi, phân tán giao dịch hay khả năng chịu lỗi cho môi trường sản xuất.
+Mỗi dịch vụ là một tiến trình HTTP độc lập (`user`, `driver`, `payment`, `ride`) kèm kho lưu trữ riêng (`storage.js`). Gateway (`gateway.js`) là cổng truy cập duy nhất cho trình duyệt và không mở trực tiếp tuyến `/api/payments` (`404`).
 
-Tài xế là dữ liệu mẫu, vị trí tĩnh chứ không phải GPS thời gian thực. Giá = 12.000đ + 7.000đ/km, làm tròn lên 1.000đ; khoảng cách ước tính bằng 1,25 lần đường chim bay, tối thiểu 0,5 km, không phải chỉ đường thực tế. Dữ liệu thanh toán là giả lập; tiền mặt được đánh dấu trả sau.
+- **Bảo mật nội bộ và xác thực người dùng:**
+  - Giao tiếp giữa Gateway và 4 microservice nội bộ được bảo vệ bằng khóa `INTERNAL_TOKEN` qua header `x-internal-token` (chặn truy cập trực tiếp với `403`, trừ `/health`), đồng thời Gateway đính kèm header `x-via-gateway`.
+  - Hỗ trợ đăng nhập và phân quyền **3 vai trò (`customer`, `driver`, `admin`)** bằng Bearer Token ký HMAC-SHA256 (`AUTH_SECRET`, tách riêng với `INTERNAL_TOKEN`); mật khẩu được băm bằng `scryptSync` kèm muối ngẫu nhiên (`salt`).
+  - Tab **Quản trị** trên giao diện được ẩn mặc định và chỉ hiển thị khi đăng nhập bằng tài khoản `role === 'admin'` (khi đăng xuất sẽ tự động ẩn đi và quay về tab **Đặt xe**). Việc xác thực thực hiện qua biểu mẫu **Đăng nhập / Đăng ký** bằng số điện thoại hoặc tên tài khoản và mật khẩu.
+  - Chống truy cập chéo (IDOR) cho hồ sơ người dùng và lịch sử chuyến đi; ẩn số điện thoại khi tra cứu `GET /api/users/:id` chưa xác thực và trả `401` khi gọi `GET /api/rides?userId=...` cho tài khoản đã đăng ký mà không có token.
+- **Lưu trữ kép an toàn (`storage.js`):**
+  - Cục bộ và Docker Compose: lưu tệp `data/<service>.json` với cơ chế ghi an toàn nguyên tử (ghi tệp `.tmp` rồi `renameSync`).
+  - Cloud PaaS (Heroku + Neon PostgreSQL): khi có `DATABASE_URL`, tự động lưu vào 4 cơ sở dữ liệu PostgreSQL tách biệt (`user_db`, `driver_db`, `payment_db`, `ride_db`) qua TLS/SSL (`rejectUnauthorized: true`), tạo sẵn 4 `UNIQUE INDEX` (chống trùng SĐT, username, biển số xe và chống tạo 2 thanh toán cho cùng một chuyến) và khóa an toàn `REQUIRE_POSTGRES=1` / `DYNO` ngăn việc rơi nhầm về JSON cục bộ nếu thiếu `DATABASE_URL`.
 
-## Chạy trên máy
+## Chạy trên máy cá nhân
 
-Cài Node.js 18 trở lên, mở terminal trong thư mục này và chạy:
+Cài Node.js 18 trở lên (khuyến nghị Node.js 22), mở terminal trong thư mục dự án và chạy:
 
-```bash
+```powershell
 npm install
 npm start
 ```
 
-Truy cập http://localhost:3000. Cần kết nối Internet để tải thư viện bản đồ và bản đồ OpenStreetMap. Dừng bằng Ctrl+C. Dữ liệu lưu trong thư mục `data/`. Để chạy các kiểm tra: `npm test`.
+Truy cập `http://localhost:3000`. Cần kết nối Internet để tải thư viện bản đồ Leaflet, lớp bản đồ OpenStreetMap và dịch vụ gợi ý địa điểm Photon. Dữ liệu cục bộ lưu trong thư mục `data/`.
 
-## Chạy bằng Docker
+Để chạy toàn bộ bộ kiểm thử tự động:
+
+```powershell
+npm test
+```
+
+## Chạy bằng Docker Compose
 
 Cài và khởi động Docker Desktop, sau đó chạy:
 
-```bash
-docker compose up --build
-```
-
-Truy cập http://localhost:3000. Dữ liệu được lưu trong Docker volumes. `docker compose down` dừng các container và giữ lại volumes.
-
-## Chạy bằng Kubernetes (Docker Desktop)
-
-Bật **Kubernetes** trong Docker Desktop, build image cục bộ và áp dụng các manifest trong thư mục `k8s/` (gồm `ConfigMap`, `Deployment`, `ClusterIP`, `NodePort`):
-
 ```powershell
-docker build -t cloudride:local .
-kubectl apply -f k8s/
-kubectl get pods
+docker compose up --build -d
+docker compose ps
 ```
 
-Truy cập `http://localhost:30080`. Để thử cơ chế tự phục hồi (*self-healing*): `kubectl delete pod -l app=payment` rồi xem `kubectl get pods`. Dọn dẹp bằng `kubectl delete -f k8s/`.
+Truy cập `http://localhost:3000`.
+
+- `Dockerfile` sử dụng base image `node:22-alpine`, cài đặt phụ thuộc bằng `npm ci --omit=dev` và chạy dưới tài khoản không đặc quyền `USER node` (non-root).
+- `docker-compose.yml` khởi tạo 5 container độc lập kèm `restart: unless-stopped`, `healthcheck`, `depends_on: condition: service_healthy`, mạng nội bộ Docker và 4 named volume (`user_data`, `driver_data`, `payment_data`, `ride_data`) gắn vào `/data`.
+- Lệnh `docker compose down` dừng các container nhưng vẫn giữ nguyên 4 volume dữ liệu.
 
 ## Triển khai 5 microservice lên Heroku + Neon PostgreSQL
 
-Dự án hỗ trợ tách thành 5 app Heroku độc lập thông qua `Procfile` (`web: node boot.js`) và biến môi trường `SERVICE` (`user`, `driver`, `payment`, `ride`, `gateway`):
+- **URL demo (Gateway):** `https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com` *(Lưu ý: để tiết kiệm hạn mức dyno sinh viên ngoài giờ chấm/bảo vệ, cả 5 app được đưa về `web=0` — trả `HTTP 503` khi ngủ — và sẽ bật `web=1` trước buổi bảo vệ **14/12**).*
 
-- Đặt `DATABASE_URL` cho từng service để tự động lưu dữ liệu vào **PostgreSQL** (ví dụ 4 database riêng trên Neon Free) thay cho tệp JSON trong `data/`.
-- Đặt `INTERNAL_TOKEN` giống nhau trên cả 5 app (`gateway`, `user`, `driver`, `payment`, `ride`) để Gateway là cổng truy cập duy nhất và khóa mọi truy cập trực tiếp từ bên ngoài vào 4 microservice nội bộ (`403`).
-- Đặt `USER_URL`, `DRIVER_URL`, `PAYMENT_URL`, `RIDE_URL` trỏ tới các app tương ứng (không có dấu `/` cuối).
+Dự án tách thành 5 app Heroku độc lập qua `Procfile` (`web: node boot.js`) và biến môi trường `SERVICE` (`user`, `driver`, `payment`, `ride`, `gateway`):
 
-Xem hướng dẫn lệnh chi tiết cho Docker Compose, Heroku, Neon và nội dung báo cáo tại [Hướng dẫn triển khai & báo cáo (Phần 3)](docs/deploy-report.md).
+- `DATABASE_URL`: mỗi dịch vụ dùng một chuỗi kết nối **Neon PostgreSQL** riêng (`user_db`, `driver_db`, `payment_db`, `ride_db`) theo nguyên tắc *Database per service*.
+- `INTERNAL_TOKEN`: đặt giống nhau trên cả 5 app để khóa mọi truy cập trực tiếp từ ngoài vào 4 dịch vụ nội bộ (`403`).
+- `AUTH_SECRET`: khóa ký và xác thực Bearer Token người dùng trên các dịch vụ.
+- `USER_URL`, `DRIVER_URL`, `PAYMENT_URL`, `RIDE_URL`: URL HTTPS của từng app (không có dấu `/` ở cuối).
+- `ADMIN_USERNAME` / `ADMIN_PASSWORD`: cấu hình tài khoản quản trị mặc định (mặc định `admin` / `admin`, lưu dạng hash `scryptSync` trong DB).
+- `REQUIRE_POSTGRES=1` (tự động kích hoạt khi phát hiện môi trường Heroku `DYNO`): ngăn dịch vụ khởi động bằng JSON tạm nếu thiếu `DATABASE_URL`.
 
-## Triển khai miễn phí trên Render
+## Tích hợp liên tục và đóng gói (CI/CD — GitHub Actions)
 
-1. Tạo một repository GitHub **riêng cho thư mục đồ án này** và đẩy mã nguồn lên đó. Không đưa thư mục dữ liệu cá nhân hoặc `.env` lên GitHub.
-2. Đăng nhập Render, chọn **New → Blueprint**, kết nối repository và chọn cấu hình `render.yaml` trong repository. Kiểm tra gói Free và chi phí hiển thị trước khi tạo.
-3. Sau khi deploy xong, mở URL Render cung cấp. Với cấu hình này, bốn service và gateway chạy dưới dạng tiến trình riêng trong một web service; Docker Compose là cấu hình trình diễn các container riêng.
+Workflow `.github/workflows/ci.yml` sử dụng Node.js 22 và tự động thực thi:
+- **Job `test`** (trên Push vào `main` và Pull Request vào `main`): `npm ci`, kiểm tra cú pháp `node --check` cho toàn bộ mã nguồn và 6 tệp test, sau đó chạy `npm test` (`121/121` ca đạt).
+- **Job `docker-build`** (trên Pull Request vào `main`): kiểm chứng đóng gói Docker image bằng `docker build`.
+- **Job `publish-image`** (khi hợp nhất/push vào nhánh `main`): tự động đăng nhập và đẩy Docker image (`:latest` và `:<sha>`) lên GitHub Container Registry (`ghcr.io`).
 
-Gói Free của Render có thể ngủ sau khi không có truy cập và lần mở tiếp theo sẽ chậm. Hệ thống tệp của instance không bền vững: dữ liệu demo có thể bị mất khi khởi động lại, triển khai lại hoặc dừng/ngủ. Không lưu dữ liệu quan trọng. Xem [tài liệu Render](https://render.com/docs/free) để kiểm tra giới hạn hiện hành. Muốn dữ liệu bền vững và triển khai các container riêng trên cloud, dùng một máy ảo đủ điều kiện Always Free và Docker Compose, hoặc thêm cơ sở dữ liệu bên ngoài; việc đó cần tài khoản cloud và cấu hình tương ứng.
+## Tài khoản mẫu (tự khởi tạo khi chạy lần đầu)
 
-## API chính
+| Vai trò | Số điện thoại / Tài khoản | Mật khẩu | Ghi chú |
+|---|---|---|---|
+| Quản trị (`admin`) | `admin` (hoặc `0909000000`) | `admin` (hoặc `admin123`) | Duyệt, từ chối, mở khóa hoặc khóa tài xế; tab **Quản trị** chỉ hiện sau khi đăng nhập Admin |
+| Khách hàng (`customer`) | `0901000001` | `123456` | Đặt xe, hủy chuyến và xem tab **Lịch sử và Giao dịch** |
+| Tài xế (`d1`) | `0902000001` | `123456` | Đã duyệt (`approved`) |
+| Tài xế (`d2`) | `0902000002` | `123456` | Đã duyệt (`approved`) |
 
-| Phương thức | Đường dẫn qua gateway | Mục đích |
+## API chính qua Gateway
+
+| Phương thức | Đường dẫn | Mục đích |
 |---|---|---|
-| GET | `/api/health` | Kiểm tra Gateway và trạng thái 4 service (`user`, `driver`, `payment`, `ride`) |
-| POST | `/api/users` | Tạo người dùng demo, body `{ "name": "An" }` |
-| GET | `/api/places?q=...&lat=...&lng=...` | Gợi ý tên/địa chỉ tại Việt Nam; tọa độ ưu tiên là tùy chọn |
-| GET | `/api/places/reverse?lat=...&lng=...` | Tra địa chỉ gần ghim; giữ nguyên tọa độ đã chọn |
-| GET | `/api/users/:id` | Xem thông tin người dùng |
-| GET | `/api/drivers` | Danh sách tài xế mẫu |
-| GET | `/api/drivers/:id` | Xem thông tin một tài xế |
-| POST | `/api/quote` | Ước tính giá với `pickup`, `destination` là `{lat,lng}` |
-| POST | `/api/rides` | Đặt xe với `userId`, `pickup`, `destination`, `method` (`cash` hoặc `demo`) |
-| GET | `/api/rides` | Danh sách chuyến xe của một người dùng (bắt buộc `?userId=...`) |
-| GET | `/api/rides/:id` | Xem chuyến xe và tài xế |
+| `GET` | `/health`, `/api/health` | Kiểm tra Gateway và tổng hợp trạng thái 4 microservice kèm chế độ lưu trữ (`json` \| `postgres`) |
+| `GET` | `/api/config` | Lấy cấu hình hiển thị công khai từ Gateway |
+| `POST` | `/api/auth/register`, `/api/auth/login` | Đăng ký Khách hàng hoặc Tài xế (`pending`); đăng nhập bằng SĐT hoặc `username` (`admin`) |
+| `GET` | `/api/auth/me` | Lấy hồ sơ người dùng (và hồ sơ tài xế nếu có) từ Bearer Token |
+| `POST` | `/api/users` | Tạo hồ sơ khách nhanh phục vụ đặt xe khi chưa đăng nhập |
+| `GET` | `/api/users/:id` | Tra cứu thông tin người dùng (kiểm tra chính chủ nếu có token; ẩn SĐT nếu không token) |
+| `GET` | `/api/places`, `/api/places/reverse` | Gợi ý địa điểm Việt Nam và tra địa chỉ từ tọa độ qua Photon/OSM |
+| `GET` | `/api/drivers`, `/api/drivers/:id` | Danh sách tài xế `approved` (Admin thêm `?includeAll=1` để xem cả `pending`, `rejected`, `locked`) |
+| `PATCH` | `/api/drivers/:id/status` | Admin duyệt (`approved`), từ chối (`rejected`) hoặc khóa (`locked`, chặn `409` nếu đang chạy chuyến `in_progress`) |
+| `POST` | `/api/drivers/:id/resubmit` | Tài xế bị từ chối (`rejected`) cập nhật lại phương tiện/biển số và nộp lại hồ sơ |
+| `PATCH` | `/api/drivers/:id/location` | Tài xế đã duyệt cập nhật tọa độ mô phỏng |
+| `POST` | `/api/quote` | Tính quãng đường và báo giá phía máy chủ từ `pickup`, `destination` |
+| `POST` | `/api/rides` | Đặt xe (`cash` hoặc `demo`), luôn tính giá và gán tài xế ở máy chủ (ưu tiên tài xế rảnh, cấm tự đặt chuyến của mình) |
+| `GET` | `/api/rides`, `/api/rides/:id` | Xem danh sách/chi tiết chuyến đi kèm chống IDOR |
+| `PATCH` | `/api/rides/:id/status` | Chuyển vòng đời chuyến (`driver_assigned` → `in_progress` → `completed` / `cancelled`); hoàn thành `cash` chốt `paid`, hủy `demo` chuyển `refunded` |
 
-Gateway cung cấp `/health`, mỗi service cũng cung cấp `/health` trong mạng nội bộ. Không công khai trực tiếp Payment Service trong gateway.
+## Kiểm thử tự động và kiểm chứng giao diện
 
-## Tài liệu chi tiết cho báo cáo
+- **Kiểm thử tự động (`npm test`):** Đạt **121 / 121 ca** (`0` thất bại, `5` suites thuộc `6` tệp kiểm thử):
+  - `test/frontend-quote.test.js`: 82 ca (quản lý báo giá, gợi ý địa điểm, khôi phục chuyến, chống lỗi khi thiếu thư viện bản đồ).
+  - `test/places.test.js`: 19 ca (tìm kiếm Photon, cache, giới hạn tần suất, tra ngược mở rộng).
+  - `test/integration.test.js`: 11 ca / 3 suites (luồng đặt xe, lưu trữ bền vững khi khởi động lại, cô lập lỗi 503, `boot.js`, `INTERNAL_TOKEN` 403).
+  - `test/hardening.test.js`: 5 ca / 1 suite (chống IDOR, từ chối/nộp lại hồ sơ tài xế, cấm khóa tài xế đang chạy chuyến, cấm tự nhận chuyến/nhảy cóc/chạy 2 chuyến, hoàn tiền `refunded`, `REQUIRE_POSTGRES=1`, kiểm tra đăng nhập `admin`/`admin`, ẩn tab Quản trị mặc định và giao diện tiếng Việt thống nhất).
+  - `test/lifecycle-auth.test.js`: 3 ca / 1 suite (RBAC, duyệt/khóa tài xế, vòng đời chuyến tiền mặt `paid` và hủy chuyến).
+  - `test/gateway-places.test.js`: 1 ca (Gateway tích hợp `/api/places` và `/api/places/reverse`).
+- **Kiểm tra thực tế trên trình duyệt Chrome:**
+  - Kiểm chứng đầy đủ trên Desktop (`1280×800`) và Mobile (`390×844`) với **0 Console errors / 0 Page Errors**: xác nhận tab Quản trị ẩn mặc định khi chưa đăng nhập, đăng nhập/đăng xuất `admin`/`admin`, đặt xe khách hàng (tính giá `4,19 km` / `42.000 ₫`, hiển thị tab **Lịch sử và Giao dịch** đúng giờ Việt Nam), và bố cục Mobile 390px không tràn ngang.
+
+## Phạm vi và Hướng phát triển
+
+- **Phạm vi mô phỏng của đồ án:** Dữ liệu vị trí tài xế là **tọa độ mô phỏng** (chưa tích hợp định vị GPS thời gian thực từ ứng dụng thiết bị tài xế), quãng đường là ước tính hình học (`1,25 × Haversine`, tối thiểu `0,5 km`) và phương thức thanh toán trực tuyến (`demo`) cùng hoàn tiền (`refunded`) là **giả lập** (không kết nối cổng thanh toán hay giao dịch tiền thật).
+- **Hướng phát triển tiếp theo:** Tích hợp kết nối thời gian thực (WebSocket) cho cập nhật vị trí GPS tài xế và trạng thái chuyến, kết nối bộ định tuyến giao thông thực tế (OSRM/Valhalla), tích hợp cổng thanh toán thực kèm khóa chống trùng lặp (`idempotency key`) và đối soát giao dịch, cùng cơ chế kiểm thử chịu tải hiệu năng cao.
+
+## Tài liệu chi tiết trong thư mục `docs/`
 
 - [Hướng dẫn sử dụng giao diện (Phần 1)](docs/frontend-guide.md)
 - [Bảng API & sơ đồ trình tự đặt xe (Phần 2)](docs/backend-api.md)
 - [Hướng dẫn triển khai Docker, Heroku + Neon & báo cáo (Phần 3)](docs/deploy-report.md)
-
-## Tích hợp giao diện Khôi với main
-
-Bản tích hợp dựa trên main `12a56a7`, giữ backend, lưu trữ JSON/PostgreSQL, health check, Docker, Kubernetes và cấu hình Cloud của bản chung. Gateway bổ sung hai API địa điểm bên cạnh các route hiện có; Dockerfile đóng gói cả `places.js`.
-
-- Nhập từ 2 ký tự để xem gợi ý cho cả điểm đón và điểm đến. Hẹn giờ tìm là 1 ms, dùng lại gợi ý trong bộ nhớ và hủy truy vấn cũ; vẫn phải chọn một kết quả cụ thể trước khi đặt. Đây không phải cam kết nhận kết quả sau 1 ms.
-- Tra cứu dùng Photon/OpenStreetMap miễn phí, không cần API key. Truy vấn mới phụ thuộc Internet và dữ liệu nguồn; máy chủ demo không bảo đảm tốc độ như Google. Gateway dùng bộ nhớ đệm 10 phút/100 truy vấn và một lượt gọi nguồn mỗi giây, dùng chung cho tìm tên và tra địa chỉ. Trình duyệt lưu gợi ý trong phiên tối đa 5 phút/50 truy vấn. Có thể cấu hình `GEOCODER_URL` ở Gateway để dùng máy chủ Photon tương thích khác.
-- Địa chỉ tra từ tọa độ có thể là địa chỉ tham khảo/khu vực lân cận; app ghi chú và giữ nguyên ghim. Khi không tải được thư viện bản đồ, nhập và chọn hai địa điểm vẫn dùng được.
-- Chỉ đặt sau khi báo giá thành công. Đổi điểm hủy báo giá cũ; lỗi tính giá có nút **Tính lại giá**. Form bị khóa khi đang gửi đặt xe, giữ đúng thông tin đã xác nhận và tránh bấm trùng sau thành công.
-- Tính giá, đặt xe, khôi phục và kiểm tra trạng thái chờ tối đa 20 giây trên frontend, dài hơn `UPSTREAM_TIMEOUT_MS=15000` mặc định của Gateway. Nếu tăng timeout Gateway trên Cloud, cần điều chỉnh frontend tương ứng. Không tự gửi lại POST đặt xe khi mất phản hồi; gửi lại vẫn có thể tạo thêm chuyến vì backend chưa có idempotency.
-- Thẻ kết quả có mã chuyến đầy đủ, giá thực tế, hành khách, địa chỉ và trạng thái thanh toán thật từ phản hồi. Có thể **Kiểm tra lại trạng thái** và **Đặt chuyến khác**. Tải lại trang khôi phục chuyến gần nhất từ máy chủ bằng ID lưu trong trình duyệt; tương thích cả ID do giao diện main cũ lưu. Tên và nhãn địa chỉ của bản mới được lưu cục bộ để khôi phục. Xóa điểm hoặc sửa hành trình bỏ thông tin khôi phục trên máy, không hủy/xóa chuyến trên backend.
-- Health hiển thị trạng thái thực của 4 service khi tải trang. Bố cục một cột ở màn hình không quá 1050 px; gợi ý hỗ trợ phím mũi tên, Enter và Esc.
-
-Chạy `npm ci` rồi `npm test` để kiểm tra cả backend, Gateway địa điểm và frontend. Kiểm thử địa điểm dùng dữ liệu mô phỏng, không phụ thuộc máy chủ Photon thật. Kiểm thử backend dùng các dải cổng riêng 3190–3234; không chạy hai bộ kiểm thử tích hợp đồng thời trên cùng máy. Docker Desktop cần có engine đang chạy trước khi build hoặc chạy Compose.
-
-Gói bàn giao cũ dựa trên `1345a57` không áp dụng trực tiếp lên main mới. Khi bàn giao bản này, tạo bản vá từ main `12a56a7` hoặc commit các thay đổi trên nhánh tích hợp; không chép đè backend và cấu hình triển khai bằng snapshot cũ.
+- [Hướng dẫn đọc code CloudRide cho người mới](docs/HUONG_DAN_DOC_CODE.md)

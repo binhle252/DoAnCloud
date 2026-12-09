@@ -2,9 +2,13 @@ services:
   user:
     build: .
     command: node service.js user
+    restart: unless-stopped
     environment:
       PORT: 3001
       DATA_DIR: /data
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
+      AUTH_SECRET: ${AUTH_SECRET:-dev-compose-auth-secret}
+      DRIVER_URL: http://driver:3002
     volumes: ["user_data:/data"]
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
@@ -16,9 +20,13 @@ services:
   driver:
     build: .
     command: node service.js driver
+    restart: unless-stopped
     environment:
       PORT: 3002
       DATA_DIR: /data
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
+      AUTH_SECRET: ${AUTH_SECRET:-dev-compose-auth-secret}
+      RIDE_URL: http://ride:3004
     volumes: ["driver_data:/data"]
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
@@ -30,9 +38,12 @@ services:
   payment:
     build: .
     command: node service.js payment
+    restart: unless-stopped
     environment:
       PORT: 3003
       DATA_DIR: /data
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
+      AUTH_SECRET: ${AUTH_SECRET:-dev-compose-auth-secret}
     volumes: ["payment_data:/data"]
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
@@ -44,9 +55,12 @@ services:
   ride:
     build: .
     command: node service.js ride
+    restart: unless-stopped
     environment:
       PORT: 3004
       DATA_DIR: /data
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
+      AUTH_SECRET: ${AUTH_SECRET:-dev-compose-auth-secret}
       USER_URL: http://user:3001
       DRIVER_URL: http://driver:3002
       PAYMENT_URL: http://payment:3003
@@ -68,9 +82,12 @@ services:
   gateway:
     build: .
     command: node gateway.js
+    restart: unless-stopped
     ports: ["3000:3000"]
     environment:
       PORT: 3000
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
+      ENABLE_DEMO_LOGIN: ${ENABLE_DEMO_LOGIN:-true}
       USER_URL: http://user:3001
       DRIVER_URL: http://driver:3002
       PAYMENT_URL: http://payment:3003
