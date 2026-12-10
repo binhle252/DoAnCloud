@@ -1,6 +1,6 @@
 /*
  * FILE NÀY LÀM GÌ?
- *   Là điểm khởi động chung (entrypoint) khi triển khai lên Docker, Heroku hoặc Kubernetes.
+ *   Là điểm khởi động chung (entrypoint) khi triển khai lên Docker hoặc Heroku.
  *   Mỗi container chỉ chạy lệnh `node boot.js`, sau đó đọc biến môi trường `SERVICE`
  *   để quyết định chạy cổng Gateway hay 1 trong 4 Microservice.
  *

@@ -212,7 +212,7 @@ const server = http.createServer(async (req, res) => {
   });
 
   try {
-    // 1. Kiểm tra riêng Gateway (dùng cho Docker / K8s liveness probe)
+    // 1. Kiểm tra riêng Gateway (dùng cho Docker healthcheck)
     if (requestUrl.pathname === '/health' && req.method === 'GET') {
       return sendJson(res, 200, { service: 'gateway', status: 'ok' });
     }

@@ -4,7 +4,7 @@
  *   Tùy vào biến môi trường `DATABASE_URL`, file sẽ tự động chọn 1 trong 2 chế độ:
  *
  *     - Có DATABASE_URL      --> PostgreSQLStore : Lưu vào bảng `cloudride_<tên>` (dùng trên Neon / Heroku)
- *     - Không có DATABASE_URL -> JsonStore       : Lưu vào file `data/<tên>.json` (dùng cục bộ / Docker / K8s PVC)
+ *     - Không có DATABASE_URL -> JsonStore       : Lưu vào file `data/<tên>.json` (dùng cục bộ / Docker volume)
  *
  *   Cả hai chế độ đều có cùng bộ hàm: init, list, findById, findByField, filterByField, insert, update, ping, close.
  *   Nhờ vậy code nghiệp vụ trong service.js không cần quan tâm bên dưới đang lưu bằng JSON hay PostgreSQL.
@@ -25,7 +25,7 @@ function assertValidField(field) {
   }
 }
 
-// ==================== 1. CHẾ ĐỘ LƯU FILE JSON (CỤC BỘ / DOCKER / K8S) ====================
+// ==================== 1. CHẾ ĐỘ LƯU FILE JSON (CỤC BỘ / DOCKER) ====================
 
 function createJsonStore(serviceName, defaultRecords) {
   const dir = process.env.DATA_DIR || path.join(__dirname, 'data');

@@ -3,7 +3,6 @@
 node_modules
 data
 docs
-k8s
 test
 .env
 *.md

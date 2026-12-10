@@ -5,7 +5,7 @@
  *   khởi chạy đồng thời 4 microservice (cổng 3001-3004) và 1 API Gateway (cổng 3000).
  *
  * LƯU Ý:
- *   Khi chạy bằng Docker / Kubernetes / Heroku, mỗi service chạy trong container riêng
+ *   Khi chạy bằng Docker / Heroku, mỗi service chạy độc lập bằng file boot.js hoặc lệnh riêng
  *   bằng file boot.js chứ không dùng file này.
  */
 
