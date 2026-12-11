@@ -25,6 +25,13 @@ function assertValidField(field) {
   }
 }
 
+// Tài khoản demo có khác so với bản ghi đang lưu không (SĐT, username, mật khẩu, vai trò, tên)
+function isSeedUserOutdated(existing, rec) {
+  return ['phone', 'username', 'passwordHash', 'role', 'driverId', 'name'].some(
+    key => (existing?.[key] ?? null) !== (rec[key] ?? null)
+  );
+}
+
 // ==================== 1. CHẾ ĐỘ LƯU FILE JSON (CỤC BỘ / DOCKER) ====================
 
 function createJsonStore(serviceName, defaultRecords) {
@@ -59,14 +66,33 @@ function createJsonStore(serviceName, defaultRecords) {
     async init() {
       fs.mkdirSync(dir, { recursive: true });
       records = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
-      let added = false;
+      let changed = false;
       for (const rec of defaultRecords) {
-        if (!records.some(x => x.id === rec.id)) {
+        const idx = records.findIndex(x => x.id === rec.id);
+        if (serviceName !== 'user') {
+          // Driver / Ride / Payment: chỉ thêm bản ghi mẫu còn thiếu, không ghi đè dữ liệu đang chạy
+          if (idx === -1) {
+            records.push({ ...rec });
+            changed = true;
+          }
+          continue;
+        }
+        // User: đồng bộ tài khoản demo (SĐT, mật khẩu) nhưng không giành SĐT/username của người khác
+        const conflict = records.some(
+          x =>
+            x.id !== rec.id &&
+            ((rec.phone && x.phone === rec.phone) || (rec.username && x.username === rec.username))
+        );
+        if (conflict) continue;
+        if (idx === -1) {
           records.push({ ...rec });
-          added = true;
+          changed = true;
+        } else if (isSeedUserOutdated(records[idx], rec)) {
+          records[idx] = { ...records[idx], ...rec };
+          changed = true;
         }
       }
-      if (added) save();
+      if (changed) save();
     },
 
     // Lấy toàn bộ danh sách bản ghi
@@ -162,12 +188,31 @@ function createPostgresStore(serviceName, defaultRecords) {
           `CREATE UNIQUE INDEX IF NOT EXISTS idx_cloudride_payment_ride ON ${table} ((data->>'rideId')) WHERE data->>'rideId' IS NOT NULL AND data->>'rideId' <> ''`
         );
       }
-      if (defaultRecords.length > 0) {
-        for (const rec of defaultRecords) {
+      for (const rec of defaultRecords) {
+        if (serviceName !== 'user') {
           await pool.query(
             `INSERT INTO ${table} (id, data) VALUES ($1, $2::jsonb) ON CONFLICT (id) DO NOTHING`,
             [rec.id, JSON.stringify(rec)]
           );
+          continue;
+        }
+        // User: đồng bộ tài khoản demo khi deploy lên Heroku/Neon (DB cũ có thể còn SĐT demo cũ)
+        const conflict = await pool.query(
+          `SELECT 1 FROM ${table} WHERE id <> $1 AND ((data->>'phone' IS NOT NULL AND data->>'phone' = $2) OR (data->>'username' IS NOT NULL AND data->>'username' = $3)) LIMIT 1`,
+          [rec.id, rec.phone || null, rec.username || null]
+        );
+        if (conflict.rows.length) continue;
+        const existing = await pool.query(`SELECT data FROM ${table} WHERE id = $1 LIMIT 1`, [rec.id]);
+        if (!existing.rows.length) {
+          await pool.query(
+            `INSERT INTO ${table} (id, data) VALUES ($1, $2::jsonb) ON CONFLICT (id) DO NOTHING`,
+            [rec.id, JSON.stringify(rec)]
+          );
+        } else if (isSeedUserOutdated(existing.rows[0].data, rec)) {
+          await pool.query(`UPDATE ${table} SET data = $2::jsonb WHERE id = $1`, [
+            rec.id,
+            JSON.stringify({ ...existing.rows[0].data, ...rec })
+          ]);
         }
       }
     },
@@ -212,17 +257,36 @@ function createPostgresStore(serviceName, defaultRecords) {
       return record;
     },
 
-    // Đọc bản ghi hiện tại, áp dụng thay đổi rồi lưu lại vào cột JSONB `data`
+    // Đọc bản ghi hiện tại với khóa hàng (SELECT ... FOR UPDATE) rồi mới áp dụng thay đổi:
+    // 2 request cập nhật cùng bản ghi đồng thời được tuần tự hóa, không còn "ghi sau đè ghi trước".
     async update(id, updater) {
-      const current = await this.findById(id);
-      if (!current) return null;
-      const next = typeof updater === 'function' ? updater({ ...current }) : { ...current, ...updater };
-      const finalRecord = { ...next, id };
-      await pool.query(`UPDATE ${table} SET data = $2::jsonb WHERE id = $1`, [
-        id,
-        JSON.stringify(finalRecord)
-      ]);
-      return finalRecord;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const locked = await client.query(`SELECT data FROM ${table} WHERE id = $1 FOR UPDATE`, [id]);
+        if (!locked.rows.length) {
+          await client.query('COMMIT');
+          return null;
+        }
+        const current = locked.rows[0].data;
+        const next = typeof updater === 'function' ? updater({ ...current }) : { ...current, ...updater };
+        const finalRecord = { ...next, id };
+        await client.query(`UPDATE ${table} SET data = $2::jsonb WHERE id = $1`, [
+          id,
+          JSON.stringify(finalRecord)
+        ]);
+        await client.query('COMMIT');
+        return finalRecord;
+      } catch (err) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          // kết nối có thể đã đứt — không cần rollback nữa
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
     },
 
     // Kiểm tra kết nối tới PostgreSQL có còn sống không

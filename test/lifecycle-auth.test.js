@@ -63,6 +63,7 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
       cwd: ROOT,
       env: {
         ...process.env,
+        DISABLE_OSRM: '1',
         DATA_DIR: dataDir,
         PORT: '3240',
         USER_PORT: '3241',
@@ -80,9 +81,9 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
     if (dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
-  test('đăng nhập tài khoản mẫu, từ chối sai mật khẩu (401), cấm tự đăng ký admin (403)', async () => {
+  test('đăng nhập 4 tài khoản mẫu dễ nhớ, từ chối sai mật khẩu (401), cấm tự đăng ký admin (403)', async () => {
     const [badStatus] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0901000001', password: 'wrong-password' }
+      body: { phone: '0911111111', password: 'wrong-password' }
     });
     assert.equal(badStatus, 401);
 
@@ -92,23 +93,61 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
     assert.equal(admRegStatus, 403);
 
     const [loginStatus, loginBody] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0901000001', password: '123456' }
+      body: { phone: '0911111111', password: '123456' }
     });
     assert.equal(loginStatus, 200);
     assert.equal(loginBody.user.role, 'customer');
     assert.equal(loginBody.user.passwordHash, undefined);
     assert.ok(loginBody.token);
 
+    // Kiểm tra đủ 4 tài khoản mẫu (1 khách, 2 tài xế d1/d2, 1 admin)
+    const [d1Status, d1Login] = await request(baseUrl, '/api/auth/login', {
+      body: { phone: '0922222222', password: '123456' }
+    });
+    assert.equal(d1Status, 200);
+    assert.equal(d1Login.user.driverId, 'd1');
+
+    const [d2Status, d2Login] = await request(baseUrl, '/api/auth/login', {
+      body: { phone: '0922222223', password: '123456' }
+    });
+    assert.equal(d2Status, 200);
+    assert.equal(d2Login.user.driverId, 'd2');
+
+    const [admSeedStatus, admSeedLogin] = await request(baseUrl, '/api/auth/login', {
+      body: { username: 'admin', password: 'admin' }
+    });
+    assert.equal(admSeedStatus, 200);
+    assert.equal(admSeedLogin.user.role, 'admin');
+
     const [meStatus, meBody] = await request(baseUrl, '/api/auth/me', {
       token: loginBody.token
     });
     assert.equal(meStatus, 200);
     assert.equal(meBody.user.id, 'demo-customer');
+
+    // Chuẩn SĐT Grab Việt Nam (10 số đầu 03/05/07/08/09 hoặc +84)
+    for (const invalidPhone of ['090123456', '09012345678', '0123456789']) {
+      const [badPhoneStatus] = await request(baseUrl, '/api/auth/register', {
+        body: { name: 'Sai SĐT', phone: invalidPhone, password: 'password123', role: 'customer' }
+      });
+      assert.equal(badPhoneStatus, 400, `Phải từ chối SĐT sai chuẩn ${invalidPhone}`);
+    }
+
+    const [plus84Status, plus84Body] = await request(baseUrl, '/api/auth/register', {
+      body: { name: 'Khách +84', phone: '+84 981 234 567', password: 'password123', role: 'customer' }
+    });
+    assert.equal(plus84Status, 201);
+    assert.equal(plus84Body.user.phone, '0981234567');
+
+    const [loginFmtStatus] = await request(baseUrl, '/api/auth/login', {
+      body: { phone: '+84 981 234 567', password: 'password123' }
+    });
+    assert.equal(loginFmtStatus, 200);
   });
 
   test('đăng ký tài xế pending -> Admin duyệt/khóa tài xế (RBAC 401/403) và kiểm chứng đặt xe bỏ qua tài xế bị khóa', async () => {
     const [custLoginStatus, custAuth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0901000001', password: '123456' }
+      body: { phone: '0911111111', password: '123456' }
     });
     assert.equal(custLoginStatus, 200);
 
@@ -160,7 +199,7 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
 
     // Admin login & manage drivers
     const [admStatus, admAuth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0909000000', password: 'admin123' }
+      body: { username: 'admin', password: 'admin' }
     });
     assert.equal(admStatus, 200);
     assert.equal(admAuth.user.role, 'admin');
@@ -191,15 +230,16 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
 
     // Booking right next to locked d1 must NOT assign locked d1
     const [bookStatus, ride] = await request(baseUrl, '/api/rides', {
+      token: custAuth.token,
       body: {
-        userId: custAuth.user.id,
         pickup: { lat: 10.7805, lng: 106.6951 },
         destination: { lat: 10.79, lng: 106.71 },
         method: 'demo'
       }
     });
     assert.equal(bookStatus, 200);
-    assert.notEqual(ride.driver.id, 'd1');
+    assert.equal(ride.status, 'SEARCHING');
+    assert.notEqual(ride.offeredDriver.id, 'd1');
 
     // Unlock d1 back for next test & test driver location update on approved newDriverId
     const [locStatus, locBody] = await request(baseUrl, `/api/drivers/${newDriverId}/location`, {
@@ -215,73 +255,107 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
       token: admAuth.token,
       body: { approvalStatus: 'approved' }
     });
+    await request(baseUrl, '/api/drivers/d1/availability', {
+      method: 'PATCH',
+      token: admAuth.token,
+      body: { isOnline: true }
+    });
+    // Dọn chuyến để test sau của custAuth không bị chặn SINGLE_ACTIVE_RIDE
+    await request(baseUrl, `/api/rides/${ride.id}/status`, {
+      method: 'PATCH',
+      token: admAuth.token,
+      body: { status: 'CANCELLED' }
+    });
   });
 
-  test('vòng đời chuyến tiền mặt (driver_assigned -> in_progress -> completed chốt paid) và hủy chuyến', async () => {
+  test('vòng đời chuyến tiền mặt (SEARCHING -> ASSIGNED -> ARRIVED -> IN_PROGRESS -> COMPLETED chốt CAPTURED) và hủy chuyến', async () => {
     const [, custAuth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0901000001', password: '123456' }
+      body: { phone: '0911111111', password: '123456' }
     });
     const [, d1Auth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0902000001', password: '123456' }
+      body: { phone: '0922222222', password: '123456' }
     });
 
-    // Book near d1 with cash
+    // Đặt chuyến gần d1 với tiền mặt -> SEARCHING, offeredDriver là d1, payment PENDING
     const [rideStatus, ride] = await request(baseUrl, '/api/rides', {
+      token: custAuth.token,
       body: {
-        userId: custAuth.user.id,
         pickup: { lat: 10.7806, lng: 106.6952 },
         destination: { lat: 10.795, lng: 106.705 },
         method: 'cash'
       }
     });
     assert.equal(rideStatus, 200);
-    assert.equal(ride.driver.id, 'd1');
-    assert.equal(ride.status, 'driver_assigned');
-    assert.equal(ride.payment.status, 'pay_on_arrival');
+    assert.equal(ride.status, 'SEARCHING');
+    assert.equal(ride.offeredDriver.id, 'd1');
+    assert.equal(ride.payment.status, 'PENDING');
 
-    // Customer cannot start trip (403)
+    // Tài xế d1 chấp nhận cuốc -> ASSIGNED
+    const [acceptStatus, accepted] = await request(baseUrl, `/api/rides/${ride.id}/respond`, {
+      method: 'POST',
+      token: d1Auth.token,
+      body: { action: 'accept' }
+    });
+    assert.equal(acceptStatus, 200);
+    assert.equal(accepted.status, 'ASSIGNED');
+    assert.equal(accepted.driver.id, 'd1');
+
+    // Khách không thể bấm cập nhật ARRIVED / IN_PROGRESS (403)
     const [custStartStatus] = await request(baseUrl, `/api/rides/${ride.id}/status`, {
       method: 'PATCH',
       token: custAuth.token,
-      body: { status: 'in_progress' }
+      body: { status: 'ARRIVED' }
     });
     assert.equal(custStartStatus, 403);
 
-    // Driver d1 starts and completes trip -> payment settles to paid
+    // d1 báo Đã đến -> Đã đón khách -> Hoàn thành chuyến -> payment chốt CAPTURED
+    const [arrivedStatus, arrived] = await request(baseUrl, `/api/rides/${ride.id}/status`, {
+      method: 'PATCH',
+      token: d1Auth.token,
+      body: { status: 'ARRIVED' }
+    });
+    assert.equal(arrivedStatus, 200);
+    assert.equal(arrived.status, 'ARRIVED');
+
     const [startStatus, started] = await request(baseUrl, `/api/rides/${ride.id}/status`, {
       method: 'PATCH',
       token: d1Auth.token,
-      body: { status: 'in_progress' }
+      body: { status: 'IN_PROGRESS' }
     });
     assert.equal(startStatus, 200);
-    assert.equal(started.status, 'in_progress');
+    assert.equal(started.status, 'IN_PROGRESS');
 
     const [doneStatus, completed] = await request(baseUrl, `/api/rides/${ride.id}/status`, {
       method: 'PATCH',
       token: d1Auth.token,
-      body: { status: 'completed' }
+      body: { status: 'COMPLETED' }
     });
     assert.equal(doneStatus, 200);
-    assert.equal(completed.status, 'completed');
-    assert.equal(completed.payment.status, 'paid');
+    assert.equal(completed.status, 'COMPLETED');
+    assert.equal(completed.payment.status, 'CAPTURED');
 
-    // Invalid transition after completion returns 400
+    // Chuyển sai sau khi hoàn thành trả 409
     const [reopenStatus] = await request(baseUrl, `/api/rides/${ride.id}/status`, {
       method: 'PATCH',
       token: d1Auth.token,
-      body: { status: 'in_progress' }
+      body: { status: 'IN_PROGRESS' }
     });
-    assert.equal(reopenStatus, 400);
+    assert.equal(reopenStatus, 409);
 
-    // Driver ride query returns rides assigned to d1
-    const [drvListStatus, drvRides] = await request(baseUrl, '/api/rides?driverId=d1');
+    // Không có token khi tra cứu danh sách chuyến tài xế -> 401; có token d1 -> thấy chuyến đã CAPTURED
+    const [unauthDrvList] = await request(baseUrl, '/api/rides?driverId=d1');
+    assert.equal(unauthDrvList, 401);
+
+    const [drvListStatus, drvRides] = await request(baseUrl, '/api/rides?driverId=d1', {
+      token: d1Auth.token
+    });
     assert.equal(drvListStatus, 200);
-    assert.ok(drvRides.some(r => r.id === ride.id && r.payment.status === 'paid'));
+    assert.ok(drvRides.some(r => r.id === ride.id && r.payment.status === 'CAPTURED'));
 
-    // Customer cancels a second cash trip -> cancelled + payment cancelled
+    // Khách hủy chuyến tiền mặt thứ 2 ở SEARCHING -> CANCELLED + payment CANCELLED
     const [, ride2] = await request(baseUrl, '/api/rides', {
+      token: custAuth.token,
       body: {
-        userId: custAuth.user.id,
         pickup: { lat: 10.7806, lng: 106.6952 },
         destination: { lat: 10.79, lng: 106.71 },
         method: 'cash'
@@ -290,10 +364,10 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
     const [cancelStatus, cancelled] = await request(baseUrl, `/api/rides/${ride2.id}/status`, {
       method: 'PATCH',
       token: custAuth.token,
-      body: { status: 'cancelled' }
+      body: { status: 'CANCELLED' }
     });
     assert.equal(cancelStatus, 200);
-    assert.equal(cancelled.status, 'cancelled');
-    assert.equal(cancelled.payment.status, 'cancelled');
+    assert.equal(cancelled.status, 'CANCELLED');
+    assert.equal(cancelled.payment.status, 'CANCELLED');
   });
 });

@@ -1,19 +1,19 @@
 <!doctype html>
 <!--
-  Giao diện web chính của CloudRide.
-  Trang này chỉ có 1 file HTML duy nhất, gồm 4 Tab:
-    1. Đặt xe (giao diện khách hàng: form đặt xe + bản đồ + thẻ kết quả)
-    2. Lịch sử và Giao dịch
-    3. Tài xế (nhận chuyến, cập nhật vị trí mô phỏng)
-    4. Quản trị Admin (duyệt / khóa tài xế)
+  Giao diện web chính của CloudRide:
+    1. Đặt xe & Theo dõi chuyến (bản đồ Leaflet, kéo thả ghim, OSRM vẽ tuyến đường thật)
+    2. Lịch sử và Giao dịch (tự đồng bộ 3 giây theo giờ Việt Nam)
+    3. Tài xế (Online/Offline, bản đồ chọn vị trí trực quan, nhận/từ chối chuyến và các bước chuyến)
+    4. Quản trị và Hệ thống (chỉ hiện với Admin: Health 4 microservice + Event Log phân tán + RBAC)
 -->
 <html lang="vi">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>CloudRide — Đặt xe dễ dàng</title>
-  <!-- Thư viện bản đồ Leaflet (OpenStreetMap) -->
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <title>CloudRide — Đặt xe thông minh</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+        crossorigin="anonymous">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -21,15 +21,10 @@
   <header>
     <div class="brand">
       <span class="logo">C</span> cloud<span>ride</span>
-      <small>ĐỒ ÁN CLOUD COMPUTING</small>
     </div>
 
-    <!-- Hiển thị trạng thái kết nối 4 microservice (User, Driver, Payment, Ride) -->
-    <div class="badge" id="systemBadge" role="status">● Đang kiểm tra hệ thống…</div>
-
-    <!-- Khu vực nút Đăng nhập hoặc thông tin tài khoản đang đăng nhập -->
     <div class="header-auth">
-      <button type="button" class="auth-btn" id="authTrigger">Đăng nhập / Đăng ký</button>
+      <button type="button" class="auth-btn" id="authTrigger" hidden>Đăng nhập / Đăng ký</button>
       <div class="auth-chip" id="authUserChip" hidden>
         <span id="authUserName"></span>
         <span class="role-badge" id="authRoleBadge"></span>
@@ -39,199 +34,200 @@
   </header>
 
   <main>
-    <!-- ==================== 2. GIỚI THIỆU & THANH CHUYỂN 4 TAB ==================== -->
-    <section class="intro">
-      <div>
-        <div class="eyebrow">DI CHUYỂN THÔNG MINH</div>
-        <h1>Đi đâu hôm nay?</h1>
-        <p>Đặt chuyến xe của bạn chỉ trong vài bước đơn giản.</p>
-      </div>
-      <div class="intro-tag">☁ &nbsp; Powered by microservices</div>
-    </section>
+    <div id="appWorkspace" hidden>
+      <!-- ==================== 2. GIỚI THIỆU & THANH CHUYỂN TAB THEO VAI TRÒ ==================== -->
+      <section class="intro">
+        <div>
+          <div class="eyebrow" id="introEyebrow">DI CHUYỂN THÔNG MINH</div>
+          <h1 id="introTitle">Đi đâu hôm nay?</h1>
+          <p id="introSubtitle">Chọn điểm đón, điểm đến trên bản đồ và theo dõi tài xế theo thời gian thực.</p>
+        </div>
+      </section>
 
-    <nav class="portal-tabs" id="portalTabs" aria-label="Chức năng chính">
-      <button type="button" class="tab-btn active" data-tab="book">Đặt xe</button>
-      <button type="button" class="tab-btn" data-tab="history">Lịch sử và Giao dịch</button>
-      <button type="button" class="tab-btn" data-tab="driver">Tài xế</button>
-      <button type="button" class="tab-btn" id="adminTabBtn" data-tab="admin" hidden>Quản trị</button>
-    </nav>
+      <nav class="portal-tabs" id="portalTabs" aria-label="Chức năng chính">
+        <button type="button" class="tab-btn active" id="bookTabBtn" data-tab="book">Đặt xe</button>
+        <button type="button" class="tab-btn" id="historyTabBtn" data-tab="history" hidden>Lịch sử và Giao dịch</button>
+        <button type="button" class="tab-btn" id="driverTabBtn" data-tab="driver" hidden>Tài xế</button>
+        <button type="button" class="tab-btn" id="adminTabBtn" data-tab="admin" hidden>Quản trị và Hệ thống</button>
+      </nav>
 
-    <!-- ==================== 3. TAB 1: ĐẶT XE & BẢN ĐỒ ==================== -->
+    <!-- ==================== 3. TAB ĐẶT XE & THEO DÕI CHUYẾN ==================== -->
     <div id="tabBook" class="tab-panel">
       <div class="layout">
-        <!-- Cột trái: Form nhập thông tin chuyến đi & báo giá -->
-        <section class="card booking" id="bookingForm" aria-busy="false">
-          <div class="step">01 <span>CHUYẾN ĐI CỦA BẠN</span></div>
-          <h2>Đặt chuyến mới</h2>
-          <p class="muted">Nhập tên hoặc địa chỉ điểm đón và điểm đến, hoặc chọn trên bản đồ để xem giá.</p>
+        <!-- Cột trái: Form đặt xe (ẩn khi đang theo dõi chuyến) hoặc Màn hình theo dõi chuyến -->
+        <div class="booking-column">
+          <section class="card booking" id="bookingForm" aria-busy="false">
+            <div class="step">01 <span>CHUYẾN ĐI CỦA BẠN</span></div>
+            <h2>Đặt chuyến mới</h2>
+            <p class="muted">Tìm địa chỉ cụ thể, chạm bản đồ hoặc kéo ghim để chỉnh điểm đón và điểm đến.</p>
 
-          <label for="name">Tên của bạn</label>
-          <input autocomplete="name" id="name" placeholder="Nhập họ và tên" maxlength="80">
-
-          <!-- Hiển thị tóm tắt điểm đón & điểm đến đã chọn -->
-          <div class="locations">
-            <div>
-              <span class="dot green"></span>
+            <div class="locations">
               <div>
-                <b>Điểm đón</b>
-                <span id="pickupLabel" class="location-address">Chưa chọn điểm đón</span>
-                <small id="pickupAddressNote" class="location-note" hidden></small>
-              </div>
-            </div>
-            <div>
-              <span class="dot orange"></span>
-              <div>
-                <b>Điểm đến</b>
-                <span id="destinationLabel" class="location-address">Chưa chọn điểm đến</span>
-                <small id="destinationAddressNote" class="location-note" hidden></small>
-              </div>
-            </div>
-          </div>
-
-          <!-- Ô tìm kiếm gợi ý điểm đón (Autocomplete qua /api/places) -->
-          <div class="place-search">
-            <form id="pickupSearchForm" role="search" aria-label="Tìm điểm đón">
-              <label for="pickupSearch">Nhập điểm đón</label>
-              <div class="place-autocomplete" id="pickupAutocomplete">
-                <div class="place-search-row">
-                  <input
-                    id="pickupSearch"
-                    type="search"
-                    role="combobox"
-                    aria-autocomplete="list"
-                    aria-expanded="false"
-                    aria-controls="pickupResults"
-                    autocomplete="off"
-                    maxlength="160"
-                    placeholder="VD: Dinh Độc Lập, TP. Hồ Chí Minh"
-                    aria-describedby="pickupSearchStatus"
-                  >
-                  <button id="pickupClear" class="search-clear" type="button" aria-label="Xóa điểm đón" hidden>×</button>
-                  <button id="searchPickup" class="search-button" type="submit" aria-label="Tìm điểm đón">Tìm</button>
+                <span class="dot green"></span>
+                <div>
+                  <b>Điểm đón</b>
+                  <span id="pickupLabel" class="location-address">Chưa chọn điểm đón</span>
+                  <small id="pickupAddressNote" class="location-note" hidden></small>
                 </div>
-                <div id="pickupDropdown" class="place-dropdown" hidden>
-                  <ul id="pickupResults" class="place-results" role="listbox" aria-label="Kết quả tìm điểm đón" hidden></ul>
-                  <div id="pickupLoading" class="place-loading" hidden>
-                    <span class="search-spinner" aria-hidden="true"></span>
-                    <span id="pickupLoadingText">Đang tìm địa điểm…</span>
+              </div>
+              <div>
+                <span class="dot orange"></span>
+                <div>
+                  <b>Điểm đến</b>
+                  <span id="destinationLabel" class="location-address">Chưa chọn điểm đến</span>
+                  <small id="destinationAddressNote" class="location-note" hidden></small>
+                </div>
+              </div>
+            </div>
+
+            <div class="place-search">
+              <form id="pickupSearchForm" role="search" aria-label="Tìm điểm đón">
+                <label for="pickupSearch">Nhập điểm đón</label>
+                <div class="place-autocomplete" id="pickupAutocomplete">
+                  <div class="place-search-row">
+                    <input
+                      id="pickupSearch"
+                      type="search"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded="false"
+                      aria-controls="pickupResults"
+                      autocomplete="off"
+                      maxlength="160"
+                      placeholder="VD: Dinh Độc Lập, Quận 1"
+                      aria-describedby="pickupSearchStatus"
+                    >
+                    <button id="pickupClear" class="search-clear" type="button" aria-label="Xóa điểm đón" hidden>×</button>
+                    <button id="searchPickup" class="search-button" type="submit" aria-label="Tìm điểm đón">Tìm</button>
+                  </div>
+                  <div id="pickupDropdown" class="place-dropdown" hidden>
+                    <ul id="pickupResults" class="place-results" role="listbox" aria-label="Kết quả tìm điểm đón" hidden></ul>
+                    <div id="pickupLoading" class="place-loading" hidden>
+                      <span class="search-spinner" aria-hidden="true"></span>
+                      <span id="pickupLoadingText">Đang tìm địa điểm…</span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            </form>
-            <p id="pickupSearchStatus" class="search-status" role="status">
-              Nhập từ 2 ký tự, kể cả tên đang gõ dở, để xem gợi ý điểm đón, rồi chọn đúng địa chỉ. Có thể dùng bản đồ hoặc Vị trí của tôi.
-            </p>
-          </div>
+              </form>
+              <p id="pickupSearchStatus" class="search-status" role="status">
+                Nhập từ 2 ký tự để xem gợi ý điểm đón cụ thể, hoặc kéo ghim xanh trên bản đồ.
+              </p>
+            </div>
 
-          <!-- Ô tìm kiếm gợi ý điểm đến -->
-          <div class="place-search">
-            <form id="destinationSearchForm" role="search" aria-label="Tìm điểm đến">
-              <label for="destinationSearch">Nhập điểm đến</label>
-              <div class="place-autocomplete" id="destinationAutocomplete">
-                <div class="place-search-row">
-                  <input
-                    id="destinationSearch"
-                    type="search"
-                    role="combobox"
-                    aria-autocomplete="list"
-                    aria-expanded="false"
-                    aria-controls="destinationResults"
-                    autocomplete="off"
-                    maxlength="160"
-                    placeholder="VD: Chợ Bến Thành, TP. Hồ Chí Minh"
-                    aria-describedby="destinationSearchStatus"
-                  >
-                  <button id="destinationClear" class="search-clear" type="button" aria-label="Xóa điểm đến" hidden>×</button>
-                  <button id="searchDestination" class="search-button" type="submit" aria-label="Tìm điểm đến">Tìm</button>
-                </div>
-                <div id="destinationDropdown" class="place-dropdown" hidden>
-                  <ul id="destinationResults" class="place-results" role="listbox" aria-label="Kết quả tìm điểm đến" hidden></ul>
-                  <div id="destinationLoading" class="place-loading" hidden>
-                    <span class="search-spinner" aria-hidden="true"></span>
-                    <span id="destinationLoadingText">Đang tìm địa điểm…</span>
+            <div class="place-search">
+              <form id="destinationSearchForm" role="search" aria-label="Tìm điểm đến">
+                <label for="destinationSearch">Nhập điểm đến</label>
+                <div class="place-autocomplete" id="destinationAutocomplete">
+                  <div class="place-search-row">
+                    <input
+                      id="destinationSearch"
+                      type="search"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded="false"
+                      aria-controls="destinationResults"
+                      autocomplete="off"
+                      maxlength="160"
+                      placeholder="VD: Chợ Bến Thành, Quận 1"
+                      aria-describedby="destinationSearchStatus"
+                    >
+                    <button id="destinationClear" class="search-clear" type="button" aria-label="Xóa điểm đến" hidden>×</button>
+                    <button id="searchDestination" class="search-button" type="submit" aria-label="Tìm điểm đến">Tìm</button>
+                  </div>
+                  <div id="destinationDropdown" class="place-dropdown" hidden>
+                    <ul id="destinationResults" class="place-results" role="listbox" aria-label="Kết quả tìm điểm đến" hidden></ul>
+                    <div id="destinationLoading" class="place-loading" hidden>
+                      <span class="search-spinner" aria-hidden="true"></span>
+                      <span id="destinationLoadingText">Đang tìm địa điểm…</span>
+                    </div>
                   </div>
                 </div>
+              </form>
+              <p id="destinationSearchStatus" class="search-status" role="status">
+                Nhập từ 2 ký tự để xem gợi ý điểm đến cụ thể.
+              </p>
+              <p class="search-attribution">
+                Địa điểm từ <a href="https://photon.komoot.io" target="_blank" rel="noopener noreferrer">Photon</a> ·
+                Tuyến đường <a href="https://project-osrm.org" target="_blank" rel="noopener noreferrer">OSRM</a> /
+                <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>.
+              </p>
+            </div>
+
+            <div class="map-actions">
+              <button class="secondary active" id="choosePickup">Chọn điểm đón</button>
+              <button class="secondary" id="chooseDestination">Chọn điểm đến</button>
+            </div>
+            <button type="button" class="secondary clear-points" id="clearPoints">Xóa điểm đã chọn</button>
+
+            <div class="fare fare-triple" id="fareEstimate" aria-busy="false">
+              <div>
+                <small>QUÃNG ĐƯỜNG</small>
+                <strong id="distance">— km</strong>
               </div>
-            </form>
-            <p id="destinationSearchStatus" class="search-status" role="status">
-              Nhập từ 2 ký tự để xem gợi ý điểm đến ngay khi đang gõ. Thêm quận, thành phố nếu có nhiều nơi trùng tên.
-            </p>
-            <p class="search-attribution">
-              Tìm kiếm bởi <a href="https://photon.komoot.io" target="_blank" rel="noopener noreferrer">Photon</a>,
-              dữ liệu © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>.
-            </p>
-          </div>
-
-          <!-- Chuyển chế độ nhấn chuột trên bản đồ: chọn điểm đón hoặc điểm đến -->
-          <div class="map-actions">
-            <button class="secondary active" id="choosePickup">Chọn điểm đón</button>
-            <button class="secondary" id="chooseDestination">Chọn điểm đến</button>
-          </div>
-          <button type="button" class="secondary clear-points" id="clearPoints">Xóa điểm đã chọn</button>
-
-          <!-- Khung hiển thị quãng đường & giá cước dự kiến -->
-          <div class="fare" id="fareEstimate" aria-busy="false">
-            <div>
-              <small>QUÃNG ĐƯỜNG ƯỚC TÍNH</small>
-              <strong id="distance">— km</strong>
+              <div>
+                <small>THỜI GIAN</small>
+                <strong id="duration">— phút</strong>
+              </div>
+              <div>
+                <small>GIÁ CHUYẾN ĐI</small>
+                <strong id="fare">— ₫</strong>
+              </div>
             </div>
-            <div>
-              <small>GIÁ CHUYẾN ĐI</small>
-              <strong id="fare">— ₫</strong>
+            <div id="quoteFeedback" class="quote-feedback">
+              <p id="quoteStatus" class="quote-status" role="status">Chọn điểm đón và điểm đến để tính giá.</p>
+              <button id="retryQuote" class="retry-quote" type="button" hidden>Tính lại giá</button>
             </div>
-          </div>
-          <div id="quoteFeedback" class="quote-feedback">
-            <p id="quoteStatus" class="quote-status" role="status">Chọn điểm đón và điểm đến để tính giá.</p>
-            <button id="retryQuote" class="retry-quote" type="button" hidden>Tính lại giá</button>
-          </div>
 
-          <!-- Phương thức thanh toán & nút Đặt xe -->
-          <label for="method">Phương thức thanh toán</label>
-          <select id="method">
-            <option value="cash">Tiền mặt khi hoàn thành</option>
-            <option value="demo">Thanh toán trực tuyến giả lập</option>
-          </select>
+            <label for="method">Phương thức thanh toán</label>
+            <select id="method">
+              <option value="cash">Tiền mặt khi hoàn thành</option>
+              <option value="demo">Ví trực tuyến giả lập (giữ tiền tạm)</option>
+            </select>
 
-          <button id="book" class="primary" aria-describedby="quoteStatus" disabled>Xác nhận đặt xe</button>
-          <p class="note">Giá dự kiến dựa trên khoảng cách đường chim bay. Thanh toán trực tuyến là giả lập.</p>
-          <div id="message" class="feedback-error" role="alert" aria-atomic="true" hidden></div>
-        </section>
+            <button id="book" class="primary" aria-describedby="quoteStatus" disabled>Xác nhận đặt xe</button>
+            <p class="note">Quãng đường tính theo tuyến đường OSRM; thanh toán trực tuyến là giả lập.</p>
+            <div id="message" class="feedback-error" role="alert" aria-atomic="true" hidden></div>
+          </section>
 
-        <!-- Cột phải: Bản đồ Leaflet & Thẻ kết quả sau khi đặt xe -->
-        <section class="map-section">
-          <div class="map-heading">
-            <div>
-              <h2>Bản đồ chuyến đi</h2>
-              <p class="muted">Nhấn vào bản đồ để chọn vị trí</p>
-            </div>
-            <button class="locate" id="locate">◎ Vị trí của tôi</button>
-          </div>
-
-          <div id="map"></div>
-          <p id="mapStatus" class="map-status" role="status" hidden></p>
-
-          <div class="map-legend">
-            <span><i class="green"></i> Điểm đón</span>
-            <span><i class="orange"></i> Điểm đến</span>
-            <span><i class="blue"></i> Tài xế mô phỏng</span>
-          </div>
-
-          <!-- Thẻ biên nhận chuyến đi: chỉ hiện sau khi đặt xe thành công -->
-          <section id="ride" class="ride" aria-labelledby="rideHeading" hidden>
+          <!-- Màn hình Theo dõi chuyến đi (thay thế hoàn toàn Form sau khi đặt xe) -->
+          <section id="ride" class="ride ride-tracker card" aria-labelledby="rideHeading" hidden>
             <div class="ride-success">
-              <span class="ride-check" aria-hidden="true">✓</span>
+              <span class="ride-check" id="rideCheckIcon" aria-hidden="true">…</span>
               <div>
-                <p id="rideStatus" class="ride-status"></p>
-                <h3 id="rideHeading" tabindex="-1">Đặt xe thành công</h3>
+                <p id="rideStatus" class="ride-status">Đang tìm tài xế…</p>
+                <h3 id="rideHeading" tabindex="-1">Đang tìm tài xế gần nhất</h3>
               </div>
             </div>
 
-            <div class="ride-driver">
+            <!-- Thanh tiến trình 5 bước của Ride State Machine -->
+            <ol class="ride-stepper" id="rideStepper" aria-label="Tiến trình chuyến đi">
+              <li data-step="SEARCHING">Tìm xe</li>
+              <li data-step="ASSIGNED">Nhận chuyến</li>
+              <li data-step="ARRIVED">Đã đến</li>
+              <li data-step="IN_PROGRESS">Đang đi</li>
+              <li data-step="COMPLETED">Hoàn thành</li>
+            </ol>
+
+            <!-- Hộp trạng thái khi đang SEARCHING hoặc đã CANCELLED -->
+            <div id="searchingBox" class="searching-box">
+              <div class="searching-row">
+                <span class="search-spinner" aria-hidden="true"></span>
+                <strong id="searchingHeadline">Đang gửi lời mời tới tài xế gần nhất…</strong>
+              </div>
+              <p class="muted" id="offeredDriverHint"></p>
+              <p class="searching-countdown" id="searchingCountdown"></p>
+            </div>
+
+            <div id="rideCancelledBanner" class="feedback-error" hidden></div>
+
+            <!-- Thông tin tài xế & ETA (chỉ hiện sau khi có tài xế nhận chuyến) -->
+            <div class="ride-driver" id="rideDriverBox" hidden>
               <span id="driverAvatar" class="driver-avatar" aria-hidden="true"></span>
               <div class="driver-details">
                 <p class="ride-caption">TÀI XẾ CỦA BẠN</p>
                 <strong id="driverName"></strong>
                 <p id="driverVehicle"></p>
+                <p id="driverEta" class="driver-eta"></p>
               </div>
               <div class="driver-plate">
                 <span>Biển số xe</span>
@@ -239,14 +235,18 @@
               </div>
             </div>
 
-            <div class="ride-metrics">
+            <div class="ride-metrics ride-metrics-triple">
               <div>
-                <span>Giá chuyến đã đặt</span>
+                <span>Giá chuyến đi</span>
                 <strong id="rideFare"></strong>
               </div>
               <div>
-                <span>Quãng đường ước tính</span>
+                <span>Quãng đường</span>
                 <strong id="rideDistance"></strong>
+              </div>
+              <div>
+                <span>Dự kiến</span>
+                <strong id="rideDuration"></strong>
               </div>
             </div>
 
@@ -265,30 +265,53 @@
             </div>
 
             <div id="rideRoute" class="ride-route"></div>
-            <p class="ride-demo-note">
-              Chuyến xe mô phỏng: tài xế và vị trí là dữ liệu mẫu, không phải theo dõi trực tiếp. Thanh toán trực tuyến là giả lập.
-            </p>
-            <button type="button" id="refreshRide" class="secondary">Kiểm tra lại trạng thái</button>
             <p id="rideUpdated" class="ride-updated" role="status"></p>
-            <button id="newRide" class="new-ride" type="button">Đặt chuyến khác</button>
+
+            <div class="tracker-actions">
+              <button type="button" id="cancelActiveRide" class="secondary danger-btn">Hủy chuyến</button>
+              <button id="newRide" class="new-ride" type="button" hidden>Đặt chuyến khác</button>
+            </div>
           </section>
+        </div>
+
+        <!-- Cột phải: Bản đồ Leaflet vẽ tuyến đường thật & mô phỏng xe di chuyển -->
+        <section class="map-section">
+          <div class="map-heading">
+            <div>
+              <h2>Bản đồ chuyến đi</h2>
+              <p class="muted">Nhấn vào bản đồ hoặc kéo thả ghim để chỉnh vị trí</p>
+            </div>
+            <button class="locate" id="locate">◎ Vị trí của tôi</button>
+          </div>
+
+          <div id="map"></div>
+          <p id="mapStatus" class="map-status" role="status" hidden></p>
+
+          <div class="map-legend">
+            <span><i class="green"></i> Điểm đón</span>
+            <span><i class="orange"></i> Điểm đến</span>
+            <span><i class="blue"></i> Xe tài xế</span>
+          </div>
         </section>
       </div>
     </div>
 
-    <!-- ==================== 4. TAB 2, 3, 4: LỊCH SỬ, TÀI XẾ, QUẢN TRỊ ==================== -->
-    <!-- Nội dung 3 tab này được public/portal.js tự động tạo khi người dùng bấm chuyển tab -->
-    <section id="tabHistory" class="tab-panel portal-panel" hidden></section>
-    <section id="tabDriver" class="tab-panel portal-panel" hidden></section>
-    <section id="tabAdmin" class="tab-panel portal-panel" hidden></section>
+    <!-- ==================== 4. TAB LỊCH SỬ, TÀI XẾ, QUẢN TRỊ & HỆ THỐNG ==================== -->
+      <section id="tabHistory" class="tab-panel portal-panel" hidden></section>
+      <section id="tabDriver" class="tab-panel portal-panel" hidden></section>
+      <section id="tabAdmin" class="tab-panel portal-panel" hidden></section>
+    </div>
 
-    <!-- ==================== 5. HỘP THOẠI ĐĂNG NHẬP / ĐĂNG KÝ ==================== -->
-    <div id="authModal" class="auth-modal-backdrop" hidden>
+    <!-- ==================== 5. MÀN HÌNH ĐĂNG NHẬP / ĐĂNG KÝ BẮT BUỘC ==================== -->
+    <div id="authModal" class="auth-modal-backdrop auth-gate-mode">
       <div class="auth-modal card" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
         <div class="auth-modal-head">
-          <h2 id="authModalTitle">Tài khoản CloudRide</h2>
-          <button type="button" class="auth-close" id="authClose" aria-label="Đóng">×</button>
+          <h2 id="authModalTitle">Đăng nhập CloudRide</h2>
+          <button type="button" class="auth-close" id="authClose" aria-label="Đóng" hidden>×</button>
         </div>
+        <p class="muted auth-gate-subtitle" id="authGateSubtitle">
+          Vui lòng đăng nhập tài khoản Khách hàng, Tài xế hoặc Quản trị để sử dụng CloudRide.
+        </p>
 
         <div class="auth-mode-tabs">
           <button type="button" class="tab-btn active" id="authModeLogin">Đăng nhập</button>
@@ -296,13 +319,12 @@
         </div>
 
         <form id="authForm">
-          <label for="authPhone" id="authPhoneLabel">Số điện thoại hoặc tài khoản</label>
-          <input id="authPhone" placeholder="VD: 0901000001 hoặc admin" autocomplete="username" required>
+          <label for="authPhone" id="authPhoneLabel">Số điện thoại</label>
+          <input id="authPhone" placeholder="VD: 0901234567" autocomplete="username" required>
 
           <label for="authPassword">Mật khẩu</label>
           <input id="authPassword" type="password" placeholder="Nhập mật khẩu" autocomplete="current-password" required>
 
-          <!-- Các ô chỉ hiện khi chuyển sang chế độ Đăng ký -->
           <div id="authRegisterFields" hidden>
             <label for="authName">Họ và tên</label>
             <input id="authName" placeholder="Nhập họ và tên" maxlength="80">
@@ -313,7 +335,6 @@
               <option value="driver">Tài xế (chờ Admin duyệt)</option>
             </select>
 
-            <!-- Thông tin xe chỉ hiện khi chọn vai trò Tài xế -->
             <div id="authDriverFields" hidden>
               <label for="authVehicle">Phương tiện</label>
               <input id="authVehicle" placeholder="VD: Honda Air Blade" maxlength="60">
@@ -331,13 +352,13 @@
 
     <!-- ==================== 6. CHÂN TRANG & NẠP JAVASCRIPT ==================== -->
     <footer>
-      CloudRide · Đồ án kiến trúc microservices
-      <span>User Service &nbsp; / &nbsp; Ride Service &nbsp; / &nbsp; Driver Service &nbsp; / &nbsp; Payment Service</span>
+      <span>© 2026 CloudRide · Ứng dụng đặt xe thông minh</span>
     </footer>
   </main>
 
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <!-- app.js xử lý đặt xe, tìm địa điểm, bản đồ; portal.js xử lý đăng nhập & 3 tab mở rộng -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+          crossorigin="anonymous"></script>
   <script src="/app.js"></script>
   <script src="/portal.js"></script>
 </body>

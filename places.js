@@ -14,11 +14,46 @@ const { setTimeout: wait } = require('node:timers/promises');
 
 // ==================== 1. CHUẨN HÓA KẾT QUẢ TỪ PHOTON ====================
 
+// Các cấp hành chính rộng không phải địa chỉ/địa điểm đón cụ thể (tránh ghim rơi giữa TP/Quận)
+const BROAD_AREA_TYPES = new Set([
+  'country',
+  'state',
+  'province',
+  'city',
+  'county',
+  'district',
+  'suburb',
+  'quarter',
+  'municipality',
+  'locality',
+  'administrative'
+]);
+
+function isBroadAdministrativeArea(props, placeName) {
+  const type = typeof props.type === 'string' ? props.type.toLowerCase() : '';
+  const osmKey = typeof props.osm_key === 'string' ? props.osm_key.toLowerCase() : '';
+  const osmValue = typeof props.osm_value === 'string' ? props.osm_value.toLowerCase() : '';
+  if (osmKey === 'boundary') return true;
+  if (BROAD_AREA_TYPES.has(type)) return true;
+  if (osmKey === 'place' && BROAD_AREA_TYPES.has(osmValue)) return true;
+
+  const hasSpecificStreet =
+    (typeof props.street === 'string' && props.street.trim()) ||
+    (typeof props.housenumber === 'string' && props.housenumber.trim());
+  const normalizedName = placeName.trim().toLowerCase();
+  const adminMatches = [props.city, props.state, props.county, props.district, props.country]
+    .filter(v => typeof v === 'string' && v.trim())
+    .map(v => v.trim().toLowerCase());
+  if (!hasSpecificStreet && adminMatches.includes(normalizedName)) return true;
+
+  return false;
+}
+
 /**
  * Chuyển đổi dữ liệu GeoJSON phức tạp của Photon thành mảng tối đa 5 địa điểm gọn nhẹ:
  * `{ name, address, label, lat, lng }`, chỉ lấy các điểm dạng Point nằm tại Việt Nam (`VN`).
  */
-function normalizePlaces(data) {
+function normalizePlaces(data, { excludeBroadAreas = false } = {}) {
   if (!Array.isArray(data.features)) throw Error('Invalid geocoder response');
 
   const seen = new Set();
@@ -38,6 +73,7 @@ function normalizePlaces(data) {
     const placeName = [props.name, props.street, props.locality, props.district, props.city, props.county, props.state]
       .find(v => typeof v === 'string' && v.trim());
     if (!placeName) continue;
+    if (excludeBroadAreas && isBroadAdministrativeArea(props, placeName)) continue;
 
     const street = [props.housenumber, props.street].filter(v => typeof v === 'string' && v.trim()).join(' ');
     const parts = [street, props.locality, props.district, props.city || props.county, props.state, props.country]
@@ -116,7 +152,7 @@ function createPlaceSearch({
   };
 
   // Thực thi lệnh gọi mạng sang Photon, có gắn timeout 10 giây và hỗ trợ hủy giữa chừng
-  async function fetchFromGeocoder(url, key, signal) {
+  async function fetchFromGeocoder(url, key, signal, { excludeBroadAreas = false } = {}) {
     busy = true;
     lastRequest = now();
 
@@ -139,7 +175,7 @@ function createPlaceSearch({
         signal: controller.signal
       });
       if (!response.ok) throw Error('Geocoder unavailable');
-      const value = { results: normalizePlaces(await response.json()) };
+      const value = { results: normalizePlaces(await response.json(), { excludeBroadAreas }) };
       return saveCachedLookup(key, value);
     } catch (error) {
       if (signal?.aborted) throw signal.reason;
@@ -183,7 +219,7 @@ function createPlaceSearch({
     const url = new URL(endpoint);
     url.search = new URLSearchParams({
       q: query,
-      limit: '5',
+      limit: '8',
       countrycode: 'VN',
       lat: String(lat),
       lon: String(lng)
@@ -195,14 +231,14 @@ function createPlaceSearch({
         if (repeated) return repeated;
         await waitForProvider(signal);
         if (signal?.aborted) throw signal.reason;
-        return fetchFromGeocoder(url, key, signal);
+        return fetchFromGeocoder(url, key, signal, { excludeBroadAreas: true });
       }, signal);
     }
 
     if (busy || now() - lastRequest < minIntervalMs) {
       throw createHttpError(429, 'Bạn đang tìm quá nhanh. Vui lòng chờ một chút rồi tìm lại.');
     }
-    return fetchFromGeocoder(url, key, signal);
+    return fetchFromGeocoder(url, key, signal, { excludeBroadAreas: true });
   };
 
   // ==================== 4. ĐỔI TỌA ĐỘ THÀNH ĐỊA CHỈ (REVERSE GEOCODE) ====================

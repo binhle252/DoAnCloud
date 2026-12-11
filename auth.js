@@ -8,13 +8,22 @@
  */
 
 const crypto = require('node:crypto');
+const { promisify } = require('node:util');
 
-// Khóa bí mật dùng để ký Token đăng nhập (ưu tiên đọc từ biến môi trường)
-const AUTH_SECRET = (
-  process.env.AUTH_SECRET ||
-  process.env.INTERNAL_TOKEN ||
-  'cloudride-dev-auth-secret'
-).trim();
+const scryptAsync = promisify(crypto.scrypt);
+
+// Khóa bí mật dùng để ký Token đăng nhập: CHỈ đọc từ biến môi trường AUTH_SECRET.
+// Không còn fallback về INTERNAL_TOKEN hay chuỗi hardcode công khai — nếu thiếu biến,
+// sinh khóa ngẫu nhiên cho phiên này (token không thể giả mạo, nhưng sẽ hết hiệu lực khi
+// khởi động lại và các dịch vụ phải CHUNG một AUTH_SECRET để xác thực chéo với nhau).
+let AUTH_SECRET = (process.env.AUTH_SECRET || '').trim();
+if (!AUTH_SECRET) {
+  AUTH_SECRET = crypto.randomBytes(32).toString('hex');
+  console.warn(
+    '[auth] AUTH_SECRET chưa đặt -> dùng khóa ngẫu nhiên chỉ tồn tại trong phiên này. ' +
+      'Các dịch vụ cần chung một AUTH_SECRET (npm start tự sinh chung; Docker/Heroku phải đặt biến môi trường).'
+  );
+}
 
 // ==================== 1. BĂM & KIỂM TRA MẬT KHẨU ====================
 
@@ -31,14 +40,15 @@ function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
 
 /**
  * Kiểm tra mật khẩu người dùng vừa nhập có khớp với chuỗi "<salt>:<hex>" đã lưu không.
- * Dùng `timingSafeEqual` để so sánh trong thời gian cố định, tránh bị dò từng ký tự.
+ * Dùng `scrypt` bất đồng bộ (không chặn event loop khi nhiều người đăng nhập cùng lúc)
+ * và `timingSafeEqual` để so sánh trong thời gian cố định, tránh bị dò từng ký tự.
  */
-function verifyPassword(password, stored) {
+async function verifyPassword(password, stored) {
   if (typeof stored !== 'string' || !stored.includes(':')) return false;
   const [salt, expectedHex] = stored.split(':');
   if (!salt || !expectedHex) return false;
 
-  const actualBuf = crypto.scryptSync(String(password), salt, 32);
+  const actualBuf = await scryptAsync(String(password), salt, 32);
   const expectedBuf = Buffer.from(expectedHex, 'hex');
   if (actualBuf.length !== expectedBuf.length) return false;
 
@@ -104,4 +114,10 @@ function publicUser(user) {
   return safe;
 }
 
-module.exports = { hashPassword, verifyPassword, signToken, verifyToken, publicUser };
+module.exports = {
+  hashPassword,
+  verifyPassword,
+  signToken,
+  verifyToken,
+  publicUser
+};

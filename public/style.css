@@ -1726,3 +1726,626 @@ input:not([role="combobox"]):focus-visible {
     grid-template-columns: 1fr;
   }
 }
+
+/* ==================== 8. NÂNG CẤP STATE MACHINE, TRACKER, DRIVER MAP & ADMIN ==================== */
+.booking-column {
+  min-width: 0;
+}
+
+.booking[hidden],
+.ride-driver[hidden],
+.searching-box[hidden],
+.tracker-actions button[hidden],
+#rideCancelledBanner[hidden] {
+  display: none;
+}
+
+.fare-triple {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.fare-triple > div {
+  flex: 1 1 96px;
+  min-width: max-content;
+}
+
+.fare-triple strong {
+  font-size: 16px;
+  white-space: nowrap;
+}
+
+.ride-tracker {
+  margin-top: 0;
+  padding: 24px;
+}
+
+.ride-stepper {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  list-style: none;
+  margin: 16px 0;
+  padding: 0;
+}
+
+.ride-stepper li {
+  position: relative;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: #82938b;
+  padding: 7px 4px;
+  border-radius: 8px;
+  background: #f3f7f5;
+  border: 1px solid #e1eae5;
+}
+
+.ride-stepper li.done {
+  background: #e8f7ef;
+  border-color: #b7e2cd;
+  color: #087f5b;
+}
+
+.ride-stepper li.current {
+  background: #087f5b;
+  border-color: #087f5b;
+  color: #fff;
+}
+
+.ride-stepper li.cancelled {
+  background: #fcebe6;
+  border-color: #f1cbbf;
+  color: #a73d23;
+}
+
+.searching-box {
+  margin: 14px 0;
+  padding: 14px 16px;
+  border-radius: 11px;
+  background: #eff8f3;
+  border: 1px solid #cde8d9;
+}
+
+.searching-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+  color: #087f5b;
+}
+
+.searching-countdown {
+  margin-top: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #166534;
+}
+
+.driver-eta {
+  margin-top: 5px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #087f5b;
+}
+
+.ride-metrics-triple {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+}
+
+.ride-metrics-triple > div {
+  flex: 1 1 108px;
+  min-width: max-content;
+}
+
+.ride-metrics-triple strong {
+  font-size: 16px;
+  white-space: nowrap;
+}
+
+.tracker-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.tracker-actions .new-ride {
+  margin-top: 0;
+}
+
+.map-pin-wrap {
+  background: transparent;
+  border: 0;
+}
+
+.map-pin {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 3px solid #fff;
+  box-shadow: 0 2px 6px #0f172a45;
+  display: block;
+}
+
+.map-pin-pickup {
+  background: #16a779;
+}
+
+.map-pin-destination {
+  background: #f2a33a;
+}
+
+.map-pin-driver {
+  width: 26px;
+  height: 26px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 13px;
+  line-height: 20px;
+  text-align: center;
+}
+
+.status-pill.st-SEARCHING {
+  background: #fff5df;
+  color: #946a17;
+}
+
+.status-pill.st-ASSIGNED,
+.status-pill.st-ARRIVED {
+  background: #eef3fd;
+  color: #3358a8;
+}
+
+.status-pill.st-IN_PROGRESS {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+.status-pill.st-COMPLETED,
+.status-pill.pay-CAPTURED {
+  background: #e8f7ef;
+  color: #087f5b;
+}
+
+.status-pill.st-CANCELLED,
+.status-pill.pay-CANCELLED {
+  background: #fcebe6;
+  color: #a73d23;
+}
+
+.status-pill.pay-AUTHORIZED {
+  background: #eef3fd;
+  color: #3358a8;
+}
+
+.status-pill.pay-PENDING {
+  background: #fff5df;
+  color: #946a17;
+}
+
+.status-pill.pay-REFUNDED {
+  background: #f3e8ff;
+  color: #6b21a8;
+}
+
+.driver-toggle-btn {
+  padding: 10px 18px;
+  border-radius: 22px;
+  font-weight: 700;
+  font-size: 13px;
+  border: 1px solid #cbd5e1;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.driver-toggle-btn.online {
+  background: #dcfce7;
+  border-color: #16a34a;
+  color: #166534;
+}
+
+.driver-map {
+  height: 280px;
+  border-radius: 12px;
+  background: #e5eee8;
+  margin-top: 12px;
+}
+
+.offer-alert-card {
+  border: 2px solid #087f5b;
+  background: #f0fdf4;
+}
+
+.admin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+}
+
+.health-card {
+  padding: 16px;
+}
+
+.health-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.health-card-top .status-pill {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.arch-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.arch-node {
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: #f1f8f4;
+  border: 1px solid #cde2d7;
+  color: #087f5b;
+}
+
+.event-timeline {
+  margin-top: 12px;
+  padding-left: 16px;
+  border-left: 2px solid #cbd5e1;
+  display: grid;
+  gap: 8px;
+}
+
+.event-item {
+  font-size: 13px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.event-item.err {
+  background: #fff5f5;
+  border-color: #fecaca;
+}
+
+@media (max-width: 520px) {
+  .fare-triple,
+  .ride-metrics-triple {
+    grid-template-columns: 1fr;
+  }
+
+  .ride-stepper {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .ride-stepper li {
+    font-size: 10px;
+    padding: 6px 2px;
+  }
+}
+
+/* ==================== 9. CỔNG ĐĂNG NHẬP BẮT BUỘC (LOGIN GATE) ==================== */
+#appWorkspace[hidden],
+.auth-close[hidden],
+.auth-gate-subtitle[hidden] {
+  display: none;
+}
+
+.auth-modal-backdrop.auth-gate-mode {
+  position: static;
+  inset: auto;
+  z-index: auto;
+  background: transparent;
+  min-height: calc(100vh - 180px);
+  display: grid;
+  place-items: center;
+  padding: 28px 0;
+}
+
+.auth-modal-backdrop.auth-gate-mode .auth-modal {
+  max-height: none;
+  overflow: visible;
+  box-shadow: 0 18px 42px #10221c12;
+}
+
+.auth-gate-subtitle {
+  margin: 0 0 14px;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+/* ==================== 10. TỈ LỆ HIỂN THỊ GỌN (~80%) CHO TOÀN BỘ MÀN HÌNH ==================== */
+body {
+  font-size: 13.5px;
+}
+
+header {
+  height: 58px;
+  padding: 0 5%;
+}
+
+.brand {
+  font-size: 20px;
+}
+
+.logo {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  font-size: 16px;
+}
+
+.auth-chip {
+  font-size: 12px;
+  padding: 3px 5px 3px 10px;
+}
+
+.logout-btn {
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.role-badge {
+  font-size: 10.5px;
+  padding: 3px 8px;
+}
+
+main {
+  max-width: 1120px;
+  padding: 22px 4% 16px;
+}
+
+.intro {
+  margin-bottom: 16px;
+}
+
+.eyebrow,
+.step {
+  font-size: 10.5px;
+}
+
+h1 {
+  font-size: 29px;
+  letter-spacing: -1px;
+  margin: 5px 0 4px;
+}
+
+h2 {
+  font-size: 17px;
+  margin: 8px 0 4px;
+}
+
+.muted {
+  font-size: 12.5px;
+}
+
+.portal-tabs {
+  gap: 6px;
+  margin: 0 0 16px;
+}
+
+.tab-btn {
+  padding: 7px 14px;
+  font-size: 12.5px;
+  min-height: 34px;
+}
+
+.layout {
+  grid-template-columns: 335px 1fr;
+  gap: 18px;
+}
+
+.card,
+.map-section {
+  border-radius: 14px;
+}
+
+.booking {
+  padding: 18px 20px;
+}
+
+.map-section {
+  padding: 16px 18px;
+}
+
+.map-heading {
+  margin-bottom: 12px;
+}
+
+.locate {
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+#map {
+  height: 420px;
+}
+
+.map-legend {
+  padding-top: 12px;
+  gap: 16px;
+  font-size: 12px;
+}
+
+.locations {
+  margin: 12px 0 8px;
+}
+
+.locations > div {
+  gap: 10px;
+  padding: 9px 11px;
+}
+
+.locations b,
+.locations small,
+.location-address {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.place-search {
+  margin: 10px 0;
+}
+
+label {
+  font-size: 12px;
+  margin: 12px 0 5px;
+}
+
+input,
+select {
+  padding: 9px 11px;
+  font-size: 13px;
+  border-radius: 8px;
+}
+
+.search-button {
+  min-height: 32px;
+  padding: 6px 11px;
+  font-size: 11.5px;
+}
+
+.search-clear {
+  width: 28px;
+  height: 32px;
+}
+
+.search-status,
+.search-attribution,
+.quote-status,
+.note {
+  font-size: 11.5px;
+  margin-top: 6px;
+}
+
+.secondary {
+  padding: 8px 6px;
+  font-size: 11.5px;
+}
+
+.fare {
+  margin-top: 12px;
+  padding: 11px 12px;
+}
+
+.fare small {
+  font-size: 9.5px;
+}
+
+.fare strong,
+.fare-triple strong {
+  font-size: 15.5px;
+  margin-top: 3px;
+}
+
+.primary {
+  padding: 11px 14px;
+  font-size: 13.5px;
+  margin-top: 12px;
+}
+
+.ride-tracker {
+  padding: 18px;
+}
+
+.auth-modal-backdrop.auth-gate-mode {
+  min-height: calc(100vh - 135px);
+  padding: 18px 0;
+}
+
+.auth-modal {
+  max-width: 360px;
+  padding: 18px 20px;
+}
+
+.auth-gate-subtitle {
+  font-size: 12px;
+  margin-bottom: 12px;
+}
+
+.auth-modal label {
+  margin: 10px 0 5px;
+}
+
+.driver-toggle-btn {
+  padding: 7px 14px;
+  font-size: 12px;
+}
+
+.driver-map {
+  height: 240px;
+}
+
+.portal-card,
+.portal-ride-card,
+.health-card {
+  padding: 14px 16px;
+}
+
+.portal-stat-card {
+  padding: 12px 14px;
+}
+
+.status-pill {
+  font-size: 11px;
+  padding: 3px 9px;
+  white-space: nowrap;
+}
+
+.event-item {
+  font-size: 12px;
+  padding: 7px 9px;
+}
+
+.arch-flow {
+  font-size: 12px;
+}
+
+.compact-btn {
+  padding: 7px 12px;
+  font-size: 12px;
+}
+
+footer {
+  padding: 16px 0;
+  font-size: 11.5px;
+}
+
+@media (max-width: 800px) {
+  header {
+    height: auto;
+    padding: 10px 5%;
+  }
+
+  .layout {
+    grid-template-columns: 1fr;
+  }
+
+  #map {
+    height: 300px;
+  }
+
+  .driver-map {
+    height: 220px;
+  }
+
+  h1 {
+    font-size: 24px;
+  }
+}

@@ -6,8 +6,10 @@ services:
     environment:
       PORT: 3001
       DATA_DIR: /data
+      # Mặc định dùng chung khóa phát triển cục bộ; khuyến nghị đặt trong .env khi chạy thật.
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
       AUTH_SECRET: ${AUTH_SECRET:-dev-compose-auth-secret}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
       DRIVER_URL: http://driver:3002
     volumes: ["user_data:/data"]
     healthcheck:
@@ -26,6 +28,7 @@ services:
       DATA_DIR: /data
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
       AUTH_SECRET: ${AUTH_SECRET:-dev-compose-auth-secret}
+      DRIVER_LOCATION_COOLDOWN_MS: ${DRIVER_LOCATION_COOLDOWN_MS:-5000}
       RIDE_URL: http://ride:3004
     volumes: ["driver_data:/data"]
     healthcheck:
@@ -64,6 +67,13 @@ services:
       USER_URL: http://user:3001
       DRIVER_URL: http://driver:3002
       PAYMENT_URL: http://payment:3003
+      DEMO_AUTO_ACCEPT: ${DEMO_AUTO_ACCEPT:-0}
+      DEMO_SPAWN: ${DEMO_SPAWN:-1}
+      SINGLE_ACTIVE_RIDE: ${SINGLE_ACTIVE_RIDE:-1}
+      MAX_DRIVER_MATCH_RADIUS_KM: ${MAX_DRIVER_MATCH_RADIUS_KM:-15}
+      MAX_RIDE_DISTANCE_KM: ${MAX_RIDE_DISTANCE_KM:-50}
+      SIM_SPEED_MULTIPLIER: ${SIM_SPEED_MULTIPLIER:-10}
+      OFFER_TIMEOUT_MS: ${OFFER_TIMEOUT_MS:-45000}
     volumes: ["ride_data:/data"]
     depends_on:
       user:
@@ -87,6 +97,7 @@ services:
     environment:
       PORT: 3000
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
+      AUTH_SECRET: ${AUTH_SECRET:-dev-compose-auth-secret}
       ENABLE_DEMO_LOGIN: ${ENABLE_DEMO_LOGIN:-true}
       USER_URL: http://user:3001
       DRIVER_URL: http://driver:3002

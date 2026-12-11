@@ -1,0 +1,121 @@
+<mxfile host="app.diagrams.net" agent="CloudRide-StudentUML">
+  <diagram name="Use Case CloudRide">
+    <mxGraphModel dx="1200" dy="800" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1080" pageHeight="790" background="#ffffff">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="sys" value="Hệ thống đặt xe CloudRide" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontStyle=1;fontSize=15;fillColor=#ffffff;strokeColor=#4d4d4d;strokeWidth=2;" vertex="1" parent="1">
+          <mxGeometry x="210" y="28" width="660" height="740" as="geometry" />
+        </mxCell>
+        <mxCell id="act_cust" value="Khách hàng" style="shape=umlActor;verticalLabelPosition=bottom;verticalAlign=top;html=1;fillColor=#dae8fc;strokeColor=#2f5597;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="80" y="292" width="40" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="act_drv" value="Tài xế" style="shape=umlActor;verticalLabelPosition=bottom;verticalAlign=top;html=1;fillColor=#d5e8d4;strokeColor=#38761d;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="962" y="286" width="40" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="act_adm" value="Quản trị viên" style="shape=umlActor;verticalLabelPosition=bottom;verticalAlign=top;html=1;fillColor=#f8cecc;strokeColor=#990000;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="962" y="634" width="40" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_auth" value="Đăng nhập / Đăng ký (3 vai trò RBAC)" style="ellipse;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="414" y="86" width="252" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_place" value="Tìm địa điểm &amp; Xem giá OSRM" style="ellipse;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="252" y="178" width="248" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_book" value="Đặt chuyến xe (tiền mặt / ví giả lập)" style="ellipse;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="252" y="276" width="248" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_track" value="Theo dõi chuyến &amp; ETA thời gian thực" style="ellipse;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="252" y="360" width="248" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_cancel" value="Hủy chuyến (hoàn tiền giả lập)" style="ellipse;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="252" y="442" width="248" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_drv_loc" value="Bật/tắt Online &amp; Định vị trên bản đồ" style="ellipse;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="578" y="178" width="252" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_drv_resp" value="Nhận / Từ chối chuyến (Broadcast 45 giây)" style="ellipse;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="578" y="268" width="252" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_drv_step" value="Cập nhật chuyến &amp; Chốt thu tiền mặt" style="ellipse;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="578" y="358" width="252" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_drv_resub" value="Nộp lại hồ sơ (khi bị từ chối)" style="ellipse;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="578" y="442" width="252" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_hist" value="Xem Lịch sử và Giao dịch (giờ VN)" style="ellipse;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="406" y="520" width="268" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_adm_hlth" value="Giám sát Health 4 Microservices" style="ellipse;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="250" y="612" width="252" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_adm_log" value="Xem Event Log (theo x-request-id)" style="ellipse;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="250" y="690" width="252" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_adm_drv" value="Duyệt / Từ chối / Khóa tài xế" style="ellipse;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="578" y="612" width="252" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="uc_adm_pay" value="Đồng bộ thanh toán treo (retry-payment)" style="ellipse;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="578" y="690" width="252" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="e100" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_cust" target="uc_place">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e101" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_cust" target="uc_auth">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e102" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_cust" target="uc_book">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e103" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_cust" target="uc_track">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e104" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_cust" target="uc_cancel">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e105" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_cust" target="uc_hist">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e106" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_drv" target="uc_auth">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e107" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_drv" target="uc_drv_loc">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e108" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_drv" target="uc_drv_resp">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e109" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_drv" target="uc_drv_step">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e110" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_drv" target="uc_drv_resub">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e111" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_drv" target="uc_hist">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e112" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_adm" target="uc_auth">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e113" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_adm" target="uc_adm_hlth">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e114" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_adm" target="uc_adm_log">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e115" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_adm" target="uc_adm_drv">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e116" value="" style="endArrow=none;html=1;strokeColor=#555555;" edge="1" parent="1" source="act_adm" target="uc_adm_pay">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="inc1" value="&lt;&lt;include&gt;&gt;" style="dashed=1;endArrow=open;html=1;" edge="1" parent="1" source="uc_book" target="uc_place">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="inc2" value="&lt;&lt;include&gt;&gt;" style="dashed=1;endArrow=open;html=1;" edge="1" parent="1" source="uc_book" target="uc_auth">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

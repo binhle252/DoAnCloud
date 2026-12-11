@@ -7,14 +7,20 @@ const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
 
-async function request(baseUrl, pathname, body, method) {
+async function request(baseUrl, pathname, body, method, extraHeaders = {}) {
   const res = await fetch(`${baseUrl}${pathname}`, {
     method: method || (body !== undefined ? 'POST' : 'GET'),
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...extraHeaders },
     body: body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined
   });
   const text = await res.text();
   return [res.status, text ? JSON.parse(text) : {}];
+}
+
+async function loginAs(baseUrl, phone, password) {
+  const [status, data] = await request(baseUrl, '/api/auth/login', { phone, password });
+  assert.equal(status, 200, `Đăng nhập ${phone} phải thành công`);
+  return { ...data, headers: { authorization: `Bearer ${data.token}` } };
 }
 
 async function stopProcessTree(child) {
@@ -68,6 +74,7 @@ function spawnStack(dir, basePort) {
     cwd: ROOT,
     env: {
       ...process.env,
+      DISABLE_OSRM: '1',
       DATA_DIR: dir,
       PORT: String(basePort),
       USER_PORT: String(basePort + 1),
@@ -117,12 +124,23 @@ describe('CloudRide backend & integration tests', () => {
     assert.equal(favRes.status, 204);
   });
 
-  test('health check gateway + 4 service và ẩn Payment Service khỏi gateway', async () => {
+  test('health check gateway + 4 service (ẩn chi tiết khi thiếu token, đầy đủ với Admin) và ẩn Payment Service khỏi gateway', async () => {
     const [gwStatus, gwBody] = await request(baseUrl, '/health');
     assert.equal(gwStatus, 200);
     assert.deepEqual(gwBody, { service: 'gateway', status: 'ok' });
 
-    const [apiStatus, apiBody] = await request(baseUrl, '/api/health');
+    // Không có token -> /api/health chỉ trả trạng thái tổng quát, ẩn topology nội bộ
+    const [pubApiStatus, pubApiBody] = await request(baseUrl, '/api/health');
+    assert.equal(pubApiStatus, 200);
+    assert.equal(pubApiBody.status, 'ok');
+    assert.equal(pubApiBody.gateway, 'ok');
+    assert.ok(pubApiBody.checkedAt);
+    assert.equal(pubApiBody.services, undefined);
+    assert.equal(pubApiBody.storage, undefined);
+
+    // Có Admin token -> /api/health trả đầy đủ services, storage, latencies
+    const adm = await loginAs(baseUrl, 'admin', 'admin');
+    const [apiStatus, apiBody] = await request(baseUrl, '/api/health', undefined, 'GET', adm.headers);
     assert.equal(apiStatus, 200);
     assert.equal(apiBody.status, 'ok');
     assert.deepEqual(apiBody.services, {
@@ -146,7 +164,7 @@ describe('CloudRide backend & integration tests', () => {
     assert.equal(paymentStatus, 404);
   });
 
-  test('tính giá tối thiểu 0.5 km (16.000đ) và gán đúng tài xế gần nhất', async () => {
+  test('tính giá tối thiểu 0.5 km (16.000đ), giới hạn 1 chuyến đang mở (409) và gán đúng tài xế gần nhất', async () => {
     const [shortStatus, shortQuote] = await request(baseUrl, '/api/quote', {
       pickup: { lat: 10.7769, lng: 106.7009 },
       destination: { lat: 10.7774, lng: 106.7012 }
@@ -155,111 +173,210 @@ describe('CloudRide backend & integration tests', () => {
     assert.equal(shortQuote.distanceKm, 0.5);
     assert.equal(shortQuote.fare, 16000);
 
-    const [, user] = await request(baseUrl, '/api/users', { name: 'Khoa' });
+    const cust = await loginAs(baseUrl, '0911111111', '123456');
 
-    const [s1, rideNearD1] = await request(baseUrl, '/api/rides', {
-      userId: user.id,
-      pickup: { lat: 10.7806, lng: 106.6952 },
-      destination: { lat: 10.79, lng: 106.71 },
-      method: 'demo'
-    });
+    const [s1, rideNearD1] = await request(
+      baseUrl,
+      '/api/rides',
+      {
+        pickup: { lat: 10.7806, lng: 106.6952 },
+        destination: { lat: 10.79, lng: 106.71 },
+        method: 'demo'
+      },
+      'POST',
+      cust.headers
+    );
     assert.equal(s1, 200);
-    assert.equal(rideNearD1.driver.id, 'd1');
+    assert.equal(rideNearD1.status, 'SEARCHING');
+    assert.equal(rideNearD1.offeredDriver.id, 'd1');
+    assert.equal(rideNearD1.userId, cust.user.id);
+    assert.equal(rideNearD1.passengerName, cust.user.name);
 
-    const [s2, rideNearD2] = await request(baseUrl, '/api/rides', {
-      userId: user.id,
-      pickup: { lat: 10.7681, lng: 106.6881 },
-      destination: { lat: 10.79, lng: 106.71 },
-      method: 'cash'
-    });
+    // Đang có chuyến SEARCHING chưa xong -> đặt thêm chuyến mới bị chặn 409 (SINGLE_ACTIVE_RIDE mặc định)
+    const [dupRideStatus] = await request(
+      baseUrl,
+      '/api/rides',
+      {
+        pickup: { lat: 10.7681, lng: 106.6881 },
+        destination: { lat: 10.79, lng: 106.71 },
+        method: 'cash'
+      },
+      'POST',
+      cust.headers
+    );
+    assert.equal(dupRideStatus, 409);
+
+    // Hủy chuyến đầu xong mới đặt chuyến thứ 2 gần d2
+    const [cancel1] = await request(
+      baseUrl,
+      `/api/rides/${rideNearD1.id}/status`,
+      { status: 'CANCELLED' },
+      'PATCH',
+      cust.headers
+    );
+    assert.equal(cancel1, 200);
+
+    const [s2, rideNearD2] = await request(
+      baseUrl,
+      '/api/rides',
+      {
+        pickup: { lat: 10.7681, lng: 106.6881 },
+        destination: { lat: 10.79, lng: 106.71 },
+        method: 'cash'
+      },
+      'POST',
+      cust.headers
+    );
     assert.equal(s2, 200);
-    assert.equal(rideNearD2.driver.id, 'd2');
+    assert.equal(rideNearD2.status, 'SEARCHING');
+    assert.equal(rideNearD2.offeredDriver.id, 'd2');
+
+    await request(baseUrl, `/api/rides/${rideNearD2.id}/status`, { status: 'CANCELLED' }, 'PATCH', cust.headers);
   });
 
-  test('đặt xe thanh toán giả lập (demo): khớp giá báo, trạng thái paid và tra cứu được', async () => {
+  test('bắt buộc đăng nhập để đặt xe (401/403), thanh toán giả lập (demo) và chặn xem/hủy chéo', async () => {
     const pickup = { lat: 10.7769, lng: 106.7009 };
     const destination = { lat: 10.79, lng: 106.71 };
 
-    const [userStatus, user] = await request(baseUrl, '/api/users', { name: '  An  ' });
-    assert.equal(userStatus, 200);
-    assert.equal(user.name, 'An');
+    // Không có token -> 401; tài xế hoặc admin đặt xe -> 403
+    const [unauthBook] = await request(baseUrl, '/api/rides', { pickup, destination, method: 'demo' });
+    assert.equal(unauthBook, 401);
 
-    const [getUserStatus, fetchedUser] = await request(baseUrl, `/api/users/${user.id}`);
-    assert.equal(getUserStatus, 200);
-    assert.deepEqual(fetchedUser, user);
+    const drv = await loginAs(baseUrl, '0922222222', '123456');
+    const [drvBook] = await request(baseUrl, '/api/rides', { pickup, destination, method: 'demo' }, 'POST', drv.headers);
+    assert.equal(drvBook, 403);
+
+    const adm = await loginAs(baseUrl, 'admin', 'admin');
+    const [admBook] = await request(baseUrl, '/api/rides', { pickup, destination, method: 'demo' }, 'POST', adm.headers);
+    assert.equal(admBook, 403);
+
+    const [regOtherStatus, otherCust] = await request(baseUrl, '/api/auth/register', {
+      name: 'Khách Hai',
+      phone: '0911111112',
+      password: 'password123',
+      role: 'customer'
+    });
+    assert.equal(regOtherStatus, 201);
+    const otherHeaders = { authorization: `Bearer ${otherCust.token}` };
+
+    const cust = await loginAs(baseUrl, '0911111111', '123456');
+
+    const [spoofBook] = await request(
+      baseUrl,
+      '/api/rides',
+      { userId: otherCust.user.id, pickup, destination, method: 'demo' },
+      'POST',
+      cust.headers
+    );
+    assert.equal(spoofBook, 403);
 
     const [quoteStatus, quote] = await request(baseUrl, '/api/quote', { pickup, destination });
     assert.equal(quoteStatus, 200);
     assert.ok(quote.fare >= 16000);
 
-    const [rideStatus, ride] = await request(baseUrl, '/api/rides', {
-      userId: user.id,
-      pickup,
-      destination,
-      method: 'demo'
-    });
+    const [rideStatus, ride] = await request(
+      baseUrl,
+      '/api/rides',
+      { pickup, destination, method: 'demo' },
+      'POST',
+      cust.headers
+    );
     assert.equal(rideStatus, 200);
+    assert.equal(ride.guestToken, undefined);
+    assert.equal(ride.userId, cust.user.id);
+    assert.equal(ride.passengerName, cust.user.name);
     assert.equal(ride.fare, quote.fare);
     assert.equal(ride.distanceKm, quote.distanceKm);
-    assert.equal(ride.status, 'driver_assigned');
+    assert.equal(ride.status, 'SEARCHING');
     assert.equal(ride.payment.method, 'demo');
-    assert.equal(ride.payment.status, 'paid');
+    assert.equal(ride.payment.status, 'AUTHORIZED');
     assert.equal(ride.payment.amount, quote.fare);
 
-    const [savedStatus, saved] = await request(baseUrl, `/api/rides/${ride.id}`);
+    // Chặn không token (401) và khách khác xem/hủy chuyến (403)
+    const [unauthDetailStatus] = await request(baseUrl, `/api/rides/${ride.id}`);
+    assert.equal(unauthDetailStatus, 401);
+
+    const [otherDetailStatus] = await request(baseUrl, `/api/rides/${ride.id}`, undefined, 'GET', otherHeaders);
+    assert.equal(otherDetailStatus, 403);
+
+    const [otherCancelStatus] = await request(
+      baseUrl,
+      `/api/rides/${ride.id}/status`,
+      { status: 'CANCELLED' },
+      'PATCH',
+      otherHeaders
+    );
+    assert.equal(otherCancelStatus, 403);
+
+    const [savedStatus, saved] = await request(baseUrl, `/api/rides/${ride.id}`, undefined, 'GET', cust.headers);
     assert.equal(savedStatus, 200);
     assert.equal(saved.id, ride.id);
-    assert.equal(saved.payment.status, 'paid');
+    assert.equal(saved.payment.status, 'AUTHORIZED');
 
-    const [noUserListStatus, noUserListBody] = await request(baseUrl, '/api/rides');
+    const [admDetailStatus] = await request(baseUrl, `/api/rides/${ride.id}`, undefined, 'GET', adm.headers);
+    assert.equal(admDetailStatus, 200);
+
+    const [unauthListStatus] = await request(baseUrl, `/api/rides?userId=${encodeURIComponent(cust.user.id)}`);
+    assert.equal(unauthListStatus, 401);
+
+    const [noUserListStatus, noUserListBody] = await request(baseUrl, '/api/rides', undefined, 'GET', cust.headers);
     assert.equal(noUserListStatus, 400);
     assert.equal(noUserListBody.error, 'Vui lòng cung cấp userId để tra cứu danh sách chuyến đi');
 
-    const [listStatus, userRides] = await request(baseUrl, `/api/rides?userId=${encodeURIComponent(user.id)}`);
+    const [listStatus, userRides] = await request(
+      baseUrl,
+      `/api/rides?userId=${encodeURIComponent(cust.user.id)}`,
+      undefined,
+      'GET',
+      cust.headers
+    );
     assert.equal(listStatus, 200);
-    assert.equal(userRides.length, 1);
-    assert.equal(userRides[0].id, ride.id);
+    assert.ok(userRides.some(r => r.id === ride.id));
 
     const utf8Name = 'Nguyễn Thị Ơn — Quận 1';
-    const [utf8Status, utf8User] = await request(baseUrl, '/api/users', { name: utf8Name });
-    assert.equal(utf8Status, 200);
-    assert.equal(utf8User.name, utf8Name);
+    const [utf8Status, utf8User] = await request(baseUrl, '/api/auth/register', {
+      name: utf8Name,
+      phone: '0911111113',
+      password: 'password123',
+      role: 'customer'
+    });
+    assert.equal(utf8Status, 201);
+    assert.equal(utf8User.user.name, utf8Name);
+
+    // Dọn chuyến demo để các ca test sau của demo-customer không bị vướng SINGLE_ACTIVE_RIDE
+    await request(baseUrl, `/api/rides/${ride.id}/status`, { status: 'CANCELLED' }, 'PATCH', cust.headers);
   });
 
-  test('đặt xe thanh toán tiền mặt (cash): khớp giá báo và trạng thái pay_on_arrival', async () => {
+  test('đặt xe thanh toán tiền mặt (cash): khớp giá báo và trạng thái PENDING', async () => {
     const pickup = { lat: 10.772, lng: 106.698 };
     const destination = { lat: 10.785, lng: 106.705 };
 
-    const [, user] = await request(baseUrl, '/api/users', { name: 'Bình' });
+    const cust = await loginAs(baseUrl, '0911111111', '123456');
     const [, quote] = await request(baseUrl, '/api/quote', { pickup, destination });
 
-    const [rideStatus, ride] = await request(baseUrl, '/api/rides', {
-      userId: user.id,
-      pickup,
-      destination,
-      method: 'cash'
-    });
+    const [rideStatus, ride] = await request(
+      baseUrl,
+      '/api/rides',
+      { pickup, destination, method: 'cash' },
+      'POST',
+      cust.headers
+    );
 
     assert.equal(rideStatus, 200);
     assert.equal(ride.fare, quote.fare);
-    assert.equal(ride.status, 'driver_assigned');
+    assert.equal(ride.status, 'SEARCHING');
     assert.equal(ride.payment.method, 'cash');
-    assert.equal(ride.payment.status, 'pay_on_arrival');
+    assert.equal(ride.payment.status, 'PENDING');
 
-    const [savedStatus, saved] = await request(baseUrl, `/api/rides/${ride.id}`);
+    const [savedStatus, saved] = await request(baseUrl, `/api/rides/${ride.id}`, undefined, 'GET', cust.headers);
     assert.equal(savedStatus, 200);
-    assert.equal(saved.payment.status, 'pay_on_arrival');
+    assert.equal(saved.payment.status, 'PENDING');
+
+    await request(baseUrl, `/api/rides/${ride.id}/status`, { status: 'CANCELLED' }, 'PATCH', cust.headers);
   });
 
   test('trả 404 rõ ràng khi người dùng, tài xế hoặc chuyến đi không tồn tại', async () => {
-    const [bookStatus, bookBody] = await request(baseUrl, '/api/rides', {
-      userId: 'user-khong-ton-tai',
-      pickup: { lat: 10.7769, lng: 106.7009 },
-      destination: { lat: 10.79, lng: 106.71 },
-      method: 'cash'
-    });
-    assert.equal(bookStatus, 404);
-    assert.equal(bookBody.error, 'Không tìm thấy người dùng');
+    const cust = await loginAs(baseUrl, '0911111111', '123456');
 
     const [userStatus, userBody] = await request(baseUrl, '/api/users/khong-ton-tai');
     assert.equal(userStatus, 404);
@@ -269,19 +386,41 @@ describe('CloudRide backend & integration tests', () => {
     assert.equal(driverStatus, 404);
     assert.equal(driverBody.error, 'Không tìm thấy tài xế');
 
-    const [rideStatus, rideBody] = await request(baseUrl, '/api/rides/khong-ton-tai');
+    const [unauthRideStatus] = await request(baseUrl, '/api/rides/khong-ton-tai');
+    assert.equal(unauthRideStatus, 401);
+
+    const [rideStatus, rideBody] = await request(
+      baseUrl,
+      '/api/rides/khong-ton-tai',
+      undefined,
+      'GET',
+      cust.headers
+    );
     assert.equal(rideStatus, 404);
     assert.equal(rideBody.error, 'Không tìm thấy chuyến đi');
   });
 
-  test('trả lỗi 400/413 rõ ràng khi dữ liệu đầu vào sai', async () => {
-    const [emptyNameStatus, emptyNameBody] = await request(baseUrl, '/api/users', { name: '   ' });
-    assert.equal(emptyNameStatus, 400);
-    assert.equal(emptyNameBody.error, 'Vui lòng nhập tên hợp lệ');
+  test('trả lỗi 400/403/413 rõ ràng khi dữ liệu đầu vào sai và chặn POST /api/users khách vãng lai', async () => {
+    const [guestDisabledStatus] = await request(baseUrl, '/api/users', { name: 'Guest' });
+    assert.equal(guestDisabledStatus, 403);
 
-    const [longNameStatus, longNameBody] = await request(baseUrl, '/api/users', { name: 'a'.repeat(81) });
+    const [emptyNameStatus, emptyNameBody] = await request(baseUrl, '/api/auth/register', {
+      name: '   ',
+      phone: '0911111191',
+      password: 'password123',
+      role: 'customer'
+    });
+    assert.equal(emptyNameStatus, 400);
+    assert.equal(emptyNameBody.error, 'Vui lòng nhập tên từ 1 đến 80 ký tự');
+
+    const [longNameStatus, longNameBody] = await request(baseUrl, '/api/auth/register', {
+      name: 'a'.repeat(81),
+      phone: '0911111192',
+      password: 'password123',
+      role: 'customer'
+    });
     assert.equal(longNameStatus, 400);
-    assert.equal(longNameBody.error, 'Vui lòng nhập tên hợp lệ');
+    assert.equal(longNameBody.error, 'Vui lòng nhập tên từ 1 đến 80 ký tự');
 
     const [badCoordStatus, badCoordBody] = await request(baseUrl, '/api/quote', {
       pickup: { lat: 999, lng: 0 },
@@ -297,33 +436,44 @@ describe('CloudRide backend & integration tests', () => {
     assert.equal(samePointStatus, 400);
     assert.equal(samePointBody.error, 'Điểm đón và điểm đến không được trùng nhau');
 
-    const [, user] = await request(baseUrl, '/api/users', { name: 'Chi' });
+    const cust = await loginAs(baseUrl, '0911111111', '123456');
 
-    const [badMethodStatus, badMethodBody] = await request(baseUrl, '/api/rides', {
-      userId: user.id,
-      pickup: { lat: 10.7769, lng: 106.7009 },
-      destination: { lat: 10.79, lng: 106.71 },
-      method: 'card'
-    });
+    const [badMethodStatus, badMethodBody] = await request(
+      baseUrl,
+      '/api/rides',
+      {
+        pickup: { lat: 10.7769, lng: 106.7009 },
+        destination: { lat: 10.79, lng: 106.71 },
+        method: 'card'
+      },
+      'POST',
+      cust.headers
+    );
     assert.equal(badMethodStatus, 400);
     assert.equal(badMethodBody.error, 'Thông tin chuyến đi không hợp lệ');
 
-    const [badUserIdStatus, badUserIdBody] = await request(baseUrl, '/api/rides', {
-      userId: 12345,
-      pickup: { lat: 10.7769, lng: 106.7009 },
-      destination: { lat: 10.79, lng: 106.71 },
-      method: 'cash'
-    });
+    const [badUserIdStatus, badUserIdBody] = await request(
+      baseUrl,
+      '/api/rides',
+      {
+        userId: 12345,
+        pickup: { lat: 10.7769, lng: 106.7009 },
+        destination: { lat: 10.79, lng: 106.71 },
+        method: 'cash'
+      },
+      'POST',
+      cust.headers
+    );
     assert.equal(badUserIdStatus, 400);
     assert.equal(badUserIdBody.error, 'Thông tin chuyến đi không hợp lệ');
 
-    const [badJsonStatus, badJsonBody] = await request(baseUrl, '/api/users', '{bad-json', 'POST');
+    const [badJsonStatus, badJsonBody] = await request(baseUrl, '/api/auth/login', '{bad-json', 'POST');
     assert.equal(badJsonStatus, 400);
     assert.equal(badJsonBody.error, 'Dữ liệu JSON không hợp lệ');
 
     const [largeStatus, largeBody] = await request(
       baseUrl,
-      '/api/users',
+      '/api/auth/register',
       JSON.stringify({ name: 'x'.repeat(11000) }),
       'POST'
     );
@@ -342,13 +492,26 @@ describe('CloudRide persistence & fault isolation', () => {
 
     try {
       assert.ok(await waitForApiHealth(persistUrl));
-      const [, user] = await request(persistUrl, '/api/users', { name: 'Lan' });
-      const [rideStatus, ride] = await request(persistUrl, '/api/rides', {
-        userId: user.id,
-        pickup: { lat: 10.7769, lng: 106.7009 },
-        destination: { lat: 10.79, lng: 106.71 },
-        method: 'demo'
+      const [regStatus, reg] = await request(persistUrl, '/api/auth/register', {
+        name: 'Lan',
+        phone: '0933111222',
+        password: 'password123',
+        role: 'customer'
       });
+      assert.equal(regStatus, 201);
+      const authHeaders = { authorization: `Bearer ${reg.token}` };
+
+      const [rideStatus, ride] = await request(
+        persistUrl,
+        '/api/rides',
+        {
+          pickup: { lat: 10.7769, lng: 106.7009 },
+          destination: { lat: 10.79, lng: 106.71 },
+          method: 'demo'
+        },
+        'POST',
+        authHeaders
+      );
       assert.equal(rideStatus, 200);
 
       await stopProcessTree(first);
@@ -357,15 +520,24 @@ describe('CloudRide persistence & fault isolation', () => {
       second = spawnStack(persistDir, 3230);
       assert.ok(await waitForApiHealth(secondUrl));
 
-      const [userAfterStatus, userAfter] = await request(secondUrl, `/api/users/${user.id}`);
+      const [userAfterStatus, userAfter] = await request(secondUrl, `/api/users/${reg.user.id}`);
       assert.equal(userAfterStatus, 200);
       assert.equal(userAfter.name, 'Lan');
 
-      const [rideAfterStatus, rideAfter] = await request(secondUrl, `/api/rides/${ride.id}`);
+      // Khởi động lại không có AUTH_SECRET cố định -> đăng nhập lại để lấy token mới của phiên mới
+      const relogged = await loginAs(secondUrl, '0933111222', 'password123');
+      const [rideAfterStatus, rideAfter] = await request(
+        secondUrl,
+        `/api/rides/${ride.id}`,
+        undefined,
+        'GET',
+        relogged.headers
+      );
       assert.equal(rideAfterStatus, 200);
       assert.equal(rideAfter.id, ride.id);
-      assert.equal(rideAfter.payment.status, 'paid');
-      assert.equal(rideAfter.driver.id, ride.driver.id);
+      assert.equal(rideAfter.passengerName, 'Lan');
+      assert.equal(rideAfter.payment.status, 'AUTHORIZED');
+      assert.equal(rideAfter.offeredDriver.id, ride.offeredDriver.id);
     } finally {
       await stopProcessTree(first);
       await stopProcessTree(second);
@@ -379,6 +551,8 @@ describe('CloudRide persistence & fault isolation', () => {
     const env = {
       ...process.env,
       DATA_DIR: faultDir,
+      INTERNAL_TOKEN: 'fault-test-internal-token',
+      AUTH_SECRET: 'fault-test-auth-secret',
       USER_URL: 'http://localhost:3211',
       DRIVER_URL: 'http://localhost:3212',
       PAYMENT_URL: 'http://localhost:3219',
@@ -399,23 +573,40 @@ describe('CloudRide persistence & fault isolation', () => {
       await waitForReady('http://localhost:3212', 200);
       await waitForReady('http://localhost:3214', 200);
 
-      const [healthStatus, health] = await request(faultUrl, '/api/health');
+      const [pubHealthStatus, pubHealth] = await request(faultUrl, '/api/health');
+      assert.equal(pubHealthStatus, 503);
+      assert.equal(pubHealth.status, 'degraded');
+      assert.equal(pubHealth.services, undefined);
+
+      const adm = await loginAs(faultUrl, 'admin', 'admin');
+      const [healthStatus, health] = await request(faultUrl, '/api/health', undefined, 'GET', adm.headers);
       assert.equal(healthStatus, 503);
       assert.equal(health.status, 'degraded');
       assert.equal(health.services.payment, 'unreachable');
 
-      const [, user] = await request(faultUrl, '/api/users', { name: 'Minh' });
-      const [bookStatus, bookBody] = await request(faultUrl, '/api/rides', {
-        userId: user.id,
-        pickup: { lat: 10.7769, lng: 106.7009 },
-        destination: { lat: 10.79, lng: 106.71 },
-        method: 'demo'
-      });
+      const cust = await loginAs(faultUrl, '0911111111', '123456');
+      const [bookStatus, bookBody] = await request(
+        faultUrl,
+        '/api/rides',
+        {
+          pickup: { lat: 10.7769, lng: 106.7009 },
+          destination: { lat: 10.79, lng: 106.71 },
+          method: 'demo'
+        },
+        'POST',
+        cust.headers
+      );
 
       assert.equal(bookStatus, 503);
       assert.equal(bookBody.error, 'Không kết nối được payment service');
 
-      const [listStatus, rides] = await request(faultUrl, `/api/rides?userId=${encodeURIComponent(user.id)}`);
+      const [listStatus, rides] = await request(
+        faultUrl,
+        `/api/rides?userId=${encodeURIComponent(cust.user.id)}`,
+        undefined,
+        'GET',
+        cust.headers
+      );
       assert.equal(listStatus, 200);
       assert.equal(rides.length, 0);
     } finally {
@@ -464,6 +655,7 @@ describe('CloudRide Heroku boot & internal token security', () => {
     const rideDirectUrl = 'http://localhost:3224';
     const env = {
       ...process.env,
+      DISABLE_OSRM: '1',
       DATA_DIR: secDir,
       INTERNAL_TOKEN: 'secret-token',
       USER_PORT: '3221',
@@ -505,23 +697,33 @@ describe('CloudRide Heroku boot & internal token security', () => {
       assert.equal(rStatus, 403);
       assert.equal(rBody.error, 'Truy cập bị từ chối (dịch vụ nội bộ)');
 
-      const [gwUserStatus, user] = await request(gwUrl, '/api/users', { name: 'Huy' });
-      assert.equal(gwUserStatus, 200);
+      const cust = await loginAs(gwUrl, '0911111111', '123456');
 
       const [gwDriversStatus, drivers] = await request(gwUrl, '/api/drivers');
       assert.equal(gwDriversStatus, 200);
       assert.ok(drivers.length >= 2);
 
-      const [rideStatus, ride] = await request(gwUrl, '/api/rides', {
-        userId: user.id,
-        pickup: { lat: 10.7769, lng: 106.7009 },
-        destination: { lat: 10.79, lng: 106.71 },
-        method: 'demo'
-      });
+      const [rideStatus, ride] = await request(
+        gwUrl,
+        '/api/rides',
+        {
+          pickup: { lat: 10.7769, lng: 106.7009 },
+          destination: { lat: 10.79, lng: 106.71 },
+          method: 'demo'
+        },
+        'POST',
+        cust.headers
+      );
       assert.equal(rideStatus, 200);
-      assert.equal(ride.payment.status, 'paid');
+      assert.equal(ride.payment.status, 'AUTHORIZED');
 
-      const [gwRidesStatus, rides] = await request(gwUrl, `/api/rides?userId=${encodeURIComponent(user.id)}`);
+      const [gwRidesStatus, rides] = await request(
+        gwUrl,
+        `/api/rides?userId=${encodeURIComponent(cust.user.id)}`,
+        undefined,
+        'GET',
+        cust.headers
+      );
       assert.equal(gwRidesStatus, 200);
       assert.equal(rides.length, 1);
     } finally {
