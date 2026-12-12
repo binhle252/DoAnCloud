@@ -179,15 +179,15 @@ curl.exe https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com/api/hea
 
 ### 4.3. Bảng tổng hợp bằng chứng nghiệm thu
 
-| Hạng mục kiểm chứng | Lệnh / Phạm vi kiểm tra | Kết quả thực tế | Bằng chứng |
+| Hạng mục kiểm chứng | Lệnh / Phạm vi kiểm tra | Kết quả thực tế | Hình trong [báo cáo](./BaoCao_DatXe_Nhom8.docx) |
 |---|---|---|---|
-| Docker Compose khởi chạy & non-root | `docker compose up -d`, `docker compose ps`, `docker compose exec -T user whoami`, `/api/health` | Các dịch vụ nghiệp vụ `healthy`, `whoami` là `node`, `/api/health` trả `4/4 ok` (`json`) | [01_docker_compose_healthy_nonroot.png](./screenshots/01_docker_compose_healthy_nonroot.png) |
-| Docker chặn `/api/payments` (`404`) & cô lập lỗi (`503`) | `POST /api/payments`, `docker compose stop payment`, `GET /api/health` | Gateway chặn `/api/payments` (`404`), dừng `payment` báo `503 degraded` | [02_docker_404_and_503_fault_isolation.png](./screenshots/02_docker_404_and_503_fault_isolation.png) |
-| Cloud Heroku + Neon (`/api/health` & bảo mật) | `GET /api/health` trên Heroku, gọi thẳng `driver` thiếu token | `4/4 ok` (`storage: "postgres"`), gọi thẳng `403` | [03_heroku_health_postgres_security.png](./screenshots/03_heroku_health_postgres_security.png) |
-| Đặt xe trên Cloud + 4 DB Neon tách biệt | Đặt chuyến trên web Heroku, kiểm tra Neon Console (`ride_db`, `cloudride_ride`) | Đặt thành công và lưu bản ghi `JSONB` trên Neon PostgreSQL | [04_heroku_web_booking_success.png](./screenshots/04_heroku_web_booking_success.png), [05a_neon_ride_db_record.png](./screenshots/05a_neon_ride_db_record.png), [05b_neon_four_databases.png](./screenshots/05b_neon_four_databases.png) |
-| CI/CD GitHub Actions | Workflow `.github/workflows/ci.yml` trên nhánh `main` và các Pull Request | Job `test` & `docker-build` xanh; `publish-image` lên `ghcr.io` khi vào `main` | [08a_github_actions_runs.png](./screenshots/08a_github_actions_runs.png), [08b_github_pr2_checks.png](./screenshots/08b_github_pr2_checks.png) |
-| Bộ kiểm thử tự động toàn dự án | `npm test` (7 tệp kiểm thử: `frontend-quote`, `places`, `integration`, `hardening`, `lifecycle-auth`, `state-machine-osrm`, `gateway-places`) | **133 / 133 ca đạt**, **0 thất bại**, **6 suites** | Chạy xác minh trực tiếp qua `node --test` |
-| Kiểm thử giao diện thực tế trên Chrome | Chrome tại `http://localhost:3000` (cổng Đăng nhập, `0911111111`, `0922222222`, `0922222223`, `admin`) | Mở web khóa ở cổng Đăng nhập, đăng nhập `0911111111` vào xem tuyến OSRM (`0,86 km` / `19.000 ₫`), đặt/hủy chuyến sạch sẽ, 4 vai trò đúng tab (**0 Console errors / 0 Page Errors / 0 lỗi CSP**) | Xác minh trực tiếp trên trình duyệt Chrome |
+| Docker Compose khởi chạy & non-root | `docker compose up --build -d`, `docker compose ps`, `docker compose exec -T user whoami` | Đủ 5 container `healthy`, `whoami` trả `node` | Hình 4.2 |
+| Bảo mật API biên & Security Headers | `curl.exe` tới `/api/rides` (chưa đăng nhập), `/api/quote` (tọa độ sai) và `HEAD /` | Chặn `401`/`400`, đầy đủ `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `CSP` | Hình 5.2 |
+| Cloud Heroku + Neon (`/api/health` & RBAC) | Tab Quản trị trên URL Heroku Gateway và trang Đăng ký trên Heroku | `4/4` dịch vụ Sẵn sàng (`POSTGRES`), đăng ký chỉ cho `Khách hàng` / `Tài xế (chờ Admin duyệt)` | Hình 4.4 và 4.5 |
+| Đặt xe trên Cloud + 4 DB Neon tách biệt | Đặt chuyến trên web Heroku, kiểm tra Neon Console (`ride_db`, `cloudride_ride`) | Lưu bản ghi `JSONB` vào `cloudride_ride`, tách riêng 4 DB (`user_db`, `driver_db`, `payment_db`, `ride_db`) | Hình 4.6 |
+| CI/CD GitHub Actions | Workflow `.github/workflows/ci.yml` khi hợp nhất Pull Request #4 vào nhánh `main` | Job `test` (23s) và `publish-image` lên `ghcr.io` (22s) đều đạt xanh | Hình 4.8 và 4.9 |
+| Bộ kiểm thử tự động toàn dự án | `npm test` (7 tệp kiểm thử: `frontend-quote`, `places`, `integration`, `hardening`, `lifecycle-auth`, `state-machine-osrm`, `gateway-places`) | **133 / 133 ca đạt**, **0 thất bại**, **6 suites** | Hình 5.1 |
+| Kiểm thử giao diện & luồng chuyến đi trên Chrome | Cổng Đăng nhập, OSRM báo giá, hủy chuyến hoàn tiền giả lập, Broadcast tài xế, hoàn thành chuyến, Admin Health & Event Log | Đủ 3 vai trò đúng tab, tính tuyến OSRM (`0,86 km` / `19.000 ₫`), hủy hoàn tiền `REFUNDED`, hoàn thành `CAPTURED`, Event Log đầy đủ | Hình 3.1 đến 3.6 |
 
 ---
 

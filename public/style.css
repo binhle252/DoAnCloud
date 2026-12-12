@@ -95,11 +95,6 @@ p {
   color: #74847d;
 }
 
-.intro-tag {
-  color: #799087;
-  font-size: 13px;
-}
-
 /* ==================== 2. BỐ CỤC 2 CỘT & FORM ĐẶT XE ==================== */
 .layout {
   display: grid;
@@ -355,7 +350,6 @@ footer {
   }
 
   .brand small,
-  .intro-tag,
   footer span {
     display: none;
   }
@@ -1086,13 +1080,6 @@ select:disabled {
   font-weight: 600;
 }
 
-.ride .ride-demo-note {
-  font-size: 11px;
-  line-height: 1.6;
-  color: #7e8b84;
-  margin-top: 8px;
-}
-
 .new-ride {
   width: 100%;
   margin-top: 16px;
@@ -1261,9 +1248,6 @@ input:not([role="combobox"]):focus-visible {
     height: 380px;
   }
 
-  .intro-tag {
-    display: none;
-  }
 }
 
 @media (max-width: 600px) {
@@ -1371,11 +1355,6 @@ input:not([role="combobox"]):focus-visible {
   line-height: 1.5;
 }
 
-#refreshRide {
-  margin-top: 14px;
-  width: 100%;
-}
-
 .ride-updated {
   font-size: 12px;
   line-height: 1.5;
@@ -1390,11 +1369,6 @@ input:not([role="combobox"]):focus-visible {
   gap: 10px;
   margin-left: auto;
   padding-left: 12px;
-}
-
-#systemBadge {
-  margin-left: 8px;
-  margin-right: 8px;
 }
 
 .auth-btn,
@@ -1528,8 +1502,7 @@ input:not([role="combobox"]):focus-visible {
 
 .portal-ride-card,
 .driver-hero,
-.portal-subcard,
-.portal-empty {
+.portal-subcard {
   padding: 20px 24px;
 }
 
@@ -1628,13 +1601,6 @@ input:not([role="combobox"]):focus-visible {
   font-size: 17px;
 }
 
-.portal-loc-form {
-  display: grid;
-  grid-template-columns: 1fr 1fr auto;
-  gap: 10px;
-  margin-top: 12px;
-}
-
 .portal-resubmit-form {
   display: grid;
   grid-template-columns: 1fr 1fr auto;
@@ -1650,11 +1616,6 @@ input:not([role="combobox"]):focus-visible {
   color: #7c5812;
   font-size: 13px;
   line-height: 1.5;
-}
-
-.portal-open-auth {
-  width: auto;
-  margin-top: 0;
 }
 
 .auth-modal-backdrop {
@@ -1721,7 +1682,6 @@ input:not([role="combobox"]):focus-visible {
     justify-content: flex-end;
   }
 
-  .portal-loc-form,
   .portal-resubmit-form {
     grid-template-columns: 1fr;
   }
@@ -2042,8 +2002,7 @@ input:not([role="combobox"]):focus-visible {
 
 /* ==================== 9. CỔNG ĐĂNG NHẬP BẮT BUỘC (LOGIN GATE) ==================== */
 #appWorkspace[hidden],
-.auth-close[hidden],
-.auth-gate-subtitle[hidden] {
+.auth-close[hidden] {
   display: none;
 }
 
@@ -2062,12 +2021,6 @@ input:not([role="combobox"]):focus-visible {
   max-height: none;
   overflow: visible;
   box-shadow: 0 18px 42px #10221c12;
-}
-
-.auth-gate-subtitle {
-  margin: 0 0 14px;
-  font-size: 13.5px;
-  line-height: 1.5;
 }
 
 /* ==================== 10. TỈ LỆ HIỂN THỊ GỌN (~80%) CHO TOÀN BỘ MÀN HÌNH ==================== */
@@ -2274,11 +2227,6 @@ select {
   padding: 18px 20px;
 }
 
-.auth-gate-subtitle {
-  font-size: 12px;
-  margin-bottom: 12px;
-}
-
 .auth-modal label {
   margin: 10px 0 5px;
 }
@@ -2296,10 +2244,6 @@ select {
 .portal-ride-card,
 .health-card {
   padding: 14px 16px;
-}
-
-.portal-stat-card {
-  padding: 12px 14px;
 }
 
 .status-pill {

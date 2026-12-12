@@ -46,7 +46,7 @@
 
   const APPROVAL_LABELS = {
     approved: 'Đã duyệt',
-    pending: 'Chờ Admin duyệt',
+    pending: 'Chờ duyệt',
     rejected: 'Bị từ chối',
     locked: 'Đã bị khóa'
   };
@@ -284,12 +284,6 @@
     const titleEl = getById('authModalTitle');
     if (titleEl) {
       titleEl.textContent = isLogin ? 'Đăng nhập CloudRide' : 'Đăng ký tài khoản CloudRide';
-    }
-    const subtitleEl = getById('authGateSubtitle');
-    if (subtitleEl) {
-      subtitleEl.textContent = isLogin
-        ? 'Vui lòng đăng nhập tài khoản Khách hàng, Tài xế hoặc Quản trị để sử dụng CloudRide.'
-        : 'Tạo tài khoản Khách hàng hoặc đăng ký Tài xế mới (chờ Admin duyệt) để bắt đầu.';
     }
 
     const phoneLabel = getById('authPhoneLabel');

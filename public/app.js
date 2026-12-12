@@ -286,17 +286,14 @@ function quoteErrorMessage(error) {
   return 'Chưa lấy được giá. Bấm “Tính lại giá” để thử lại.';
 }
 
-function bookingErrorMessage(error, stage) {
+function bookingErrorMessage(error) {
   if (error.status === 401) return 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại để đặt xe.';
   if (error.status === 403 && error.message) return error.message;
-  if (stage === 'ride' && (['network', 'timeout', 'response'].includes(error.kind) || error.status >= 500)) {
+  if (['network', 'timeout', 'response'].includes(error.kind) || error.status >= 500) {
     return error.message && /tài xế/.test(error.message)
       ? error.message
       : 'Kết quả đặt xe chưa được xác nhận do kết nối hoặc dịch vụ tạm gián đoạn. Bạn có thể thử lại.';
   }
-  if (/tài xế/i.test(error.message)) return error.message;
-  if (error.kind === 'timeout') return 'Dịch vụ phản hồi quá lâu. Thông tin chuyến vẫn được giữ; bạn có thể thử đặt xe lại.';
-  if (error.kind === 'network') return 'Không kết nối được dịch vụ. Kiểm tra mạng rồi bấm “Thử đặt xe lại”.';
   return error.message || 'Chưa đặt được xe. Thông tin chuyến vẫn được giữ; bạn có thể thử đặt xe lại.';
 }
 
@@ -1525,7 +1522,6 @@ getById('book').onclick = async () => {
   setBookingState(true);
   clearRideResult();
 
-  const stage = 'ride';
   try {
     // Tên và chủ chuyến do server lấy từ token đăng nhập
     const ride = await callApi(
@@ -1542,10 +1538,10 @@ getById('book').onclick = async () => {
   } catch (err) {
     if (err.status === 401) {
       bookingFailed = false;
-      requireLogin(bookingErrorMessage(err, stage));
+      requireLogin(bookingErrorMessage(err));
     } else {
       bookingFailed = true;
-      showMessage(bookingErrorMessage(err, stage), 'booking');
+      showMessage(bookingErrorMessage(err), 'booking');
     }
   } finally {
     activeTrip = null;

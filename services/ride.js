@@ -43,6 +43,16 @@ function createRideRoutes(ctx) {
     );
   }
 
+  function isNearPickup(driver, pickup) {
+    return calculateDistanceKm(driver, pickup) <= MAX_DRIVER_MATCH_RADIUS_KM;
+  }
+
+  // Tài xế được mời từ đầu hoặc vừa đi vào bán kính đón đều có thể phản hồi.
+  function isInvitedOrNearPickup(ride, driverId, driver) {
+    const wasInvited = Array.isArray(ride.candidateDriverIds) && ride.candidateDriverIds.includes(driverId);
+    return wasInvited || isNearPickup(driver, ride.pickup);
+  }
+
   // Event Log là dữ liệu quan trắc nội bộ (liệt kê từng lần gọi liên dịch vụ, x-request-id):
   // chỉ trả về cho Admin. Khách/tài xế nhận bản sao đã bỏ trường `events`.
   function buildRideResponse(ride, assignedDriver, offeredDriver = null, viewerRole = null) {
@@ -194,7 +204,7 @@ function createRideRoutes(ctx) {
   }
 
   // Khi 1 tài xế từ chối: giữ chuyến ở trạng thái SEARCHING nếu còn người khác trong bán kính, hoặc hủy nếu hết
-  async function offerNextDriverOrCancel(ride, rejectedDriverId, reqId, actionTag) {
+  async function offerNextDriverOrCancel(ride, rejectedDriverId, reqId) {
     const events = [...(ride.events || [])];
     const rejected = [...new Set([...(ride.rejectedDriverIds || []), rejectedDriverId])];
 
@@ -213,12 +223,11 @@ function createRideRoutes(ctx) {
     const excludeDriverId = ride.passengerDriverId || null;
     const candidates = onlineDrivers
       .filter(
-        d =>
-          !rejected.includes(d.id) &&
-          !busyIds.has(d.id) &&
-          (!excludeDriverId || d.id !== excludeDriverId) &&
-          ((Array.isArray(ride.candidateDriverIds) && ride.candidateDriverIds.includes(d.id)) ||
-            calculateDistanceKm(d, ride.pickup) <= MAX_DRIVER_MATCH_RADIUS_KM)
+        driver =>
+          !rejected.includes(driver.id) &&
+          !busyIds.has(driver.id) &&
+          (!excludeDriverId || driver.id !== excludeDriverId) &&
+          isInvitedOrNearPickup(ride, driver.id, driver)
       )
       .sort((a, b) => calculateDistanceKm(a, ride.pickup) - calculateDistanceKm(b, ride.pickup));
 
@@ -229,7 +238,7 @@ function createRideRoutes(ctx) {
           requestId: reqId,
           source: 'driver',
           target: 'ride',
-          action: actionTag,
+          action: 'DRIVER_REJECTED',
           status: 200,
           durationMs: 0,
           detail: `Tài xế ${rejectedDriverId} từ chối -> chuyến đi vẫn mở cho ${candidates.length} tài xế còn lại`
@@ -270,32 +279,14 @@ function createRideRoutes(ctx) {
     }));
   }
 
-  async function handleQuote(res, body, requestId) {
-    if (!isValidPoint(body.pickup) || !isValidPoint(body.destination)) {
-      throw new HttpError(400, 'Tọa độ không hợp lệ');
-    }
-    if (isSamePoint(body.pickup, body.destination)) {
-      throw new HttpError(400, 'Điểm đón và điểm đến không được trùng nhau');
-    }
-
-    const quote = await calculateQuoteFromRoute(body.pickup, body.destination);
-    if (quote.distanceKm > MAX_RIDE_DISTANCE_KM) {
-      sendJson(
-        res,
-        200,
-        {
-          ...quote,
-          serviceable: false,
-          unserviceableReason: `Quãng đường vượt quá giới hạn ${MAX_RIDE_DISTANCE_KM} km. Vui lòng chọn tuyến ngắn hơn.`,
-          nearbyDriverCount: 0,
-          maxDistanceKm: MAX_RIDE_DISTANCE_KM,
-          matchRadiusKm: MAX_DRIVER_MATCH_RADIUS_KM,
-          demoSpawnEnabled: DEMO_SPAWN,
-          demoSpawnWillTrigger: false
-        },
-        requestId
-      );
-      return true;
+  async function getQuoteAvailability(pickup, distanceKm, requestId) {
+    if (distanceKm > MAX_RIDE_DISTANCE_KM) {
+      return {
+        serviceable: false,
+        unserviceableReason: `Quãng đường vượt quá giới hạn ${MAX_RIDE_DISTANCE_KM} km. Vui lòng chọn tuyến ngắn hơn.`,
+        nearbyDriverCount: 0,
+        demoSpawnWillTrigger: false
+      };
     }
 
     const onlineDrivers = await callInternalService(
@@ -307,66 +298,55 @@ function createRideRoutes(ctx) {
       requestId
     ).catch(() => null);
 
-    let serviceable = true;
-    let unserviceableReason = null;
-    let nearbyDriverCount = Array.isArray(onlineDrivers) ? onlineDrivers.length : 0;
-    let demoSpawnWillTrigger = false;
-
-    // Fail-closed: nếu không kiểm tra được tài xế trực tuyến (Driver Service lỗi),
-    // báo giá trả serviceable=null + lý do, thay vì giả định "có tài xế" như trước.
+    // Khi Driver Service chưa phản hồi, khách vẫn xem được giá và có thể thử đặt xe.
     if (!Array.isArray(onlineDrivers)) {
-      sendJson(
-        res,
-        200,
-        {
-          ...quote,
-          serviceable: null,
-          unserviceableReason: 'Không kiểm tra được tài xế trực tuyến lúc này. Bạn vẫn có thể thử đặt xe.',
-          nearbyDriverCount: 0,
-          maxDistanceKm: MAX_RIDE_DISTANCE_KM,
-          matchRadiusKm: MAX_DRIVER_MATCH_RADIUS_KM,
-          demoSpawnEnabled: DEMO_SPAWN,
-          demoSpawnWillTrigger: false
-        },
-        requestId
-      );
-      return true;
+      return {
+        serviceable: null,
+        unserviceableReason: 'Không kiểm tra được tài xế trực tuyến lúc này. Bạn vẫn có thể thử đặt xe.',
+        nearbyDriverCount: 0,
+        demoSpawnWillTrigger: false
+      };
     }
 
-    {
-      const busyIds = getBusyDriverIds(await store.list());
-      const idleDrivers = onlineDrivers.filter(d => !busyIds.has(d.id));
-      const nearbyDrivers = idleDrivers.filter(
-        d => calculateDistanceKm(d, body.pickup) <= MAX_DRIVER_MATCH_RADIUS_KM
-      );
-      nearbyDriverCount = nearbyDrivers.length;
+    const busyIds = getBusyDriverIds(await store.list());
+    const idleDrivers = onlineDrivers.filter(driver => !busyIds.has(driver.id));
+    const nearbyDriverCount = idleDrivers.filter(driver => isNearPickup(driver, pickup)).length;
+    const demoSpawnWillTrigger = nearbyDriverCount === 0 && idleDrivers.length > 0 && DEMO_SPAWN;
 
-      if (nearbyDrivers.length === 0) {
-        if (DEMO_SPAWN && idleDrivers.length > 0) {
-          serviceable = true;
-          demoSpawnWillTrigger = true;
-        } else {
-          serviceable = false;
-          unserviceableReason =
-            idleDrivers.length === 0
-              ? 'Hiện chưa có tài xế trực tuyến sẵn sàng.'
-              : `Chưa có tài xế quanh khu vực này (bán kính ${MAX_DRIVER_MATCH_RADIUS_KM} km).`;
-        }
-      }
+    if (nearbyDriverCount > 0 || demoSpawnWillTrigger) {
+      return { serviceable: true, unserviceableReason: null, nearbyDriverCount, demoSpawnWillTrigger };
     }
 
+    return {
+      serviceable: false,
+      unserviceableReason: idleDrivers.length === 0
+        ? 'Hiện chưa có tài xế trực tuyến sẵn sàng.'
+        : `Chưa có tài xế quanh khu vực này (bán kính ${MAX_DRIVER_MATCH_RADIUS_KM} km).`,
+      nearbyDriverCount: 0,
+      demoSpawnWillTrigger: false
+    };
+  }
+
+  async function handleQuote(res, body, requestId) {
+    const { pickup, destination } = body;
+    if (!isValidPoint(pickup) || !isValidPoint(destination)) {
+      throw new HttpError(400, 'Tọa độ không hợp lệ');
+    }
+    if (isSamePoint(pickup, destination)) {
+      throw new HttpError(400, 'Điểm đón và điểm đến không được trùng nhau');
+    }
+
+    const quote = await calculateQuoteFromRoute(pickup, destination);
+    const availability = await getQuoteAvailability(pickup, quote.distanceKm, requestId);
     sendJson(
       res,
       200,
       {
         ...quote,
-        serviceable,
-        unserviceableReason,
-        nearbyDriverCount,
+        ...availability,
         maxDistanceKm: MAX_RIDE_DISTANCE_KM,
         matchRadiusKm: MAX_DRIVER_MATCH_RADIUS_KM,
-        demoSpawnEnabled: DEMO_SPAWN,
-        demoSpawnWillTrigger
+        demoSpawnEnabled: DEMO_SPAWN
       },
       requestId
     );
@@ -452,7 +432,7 @@ function createRideRoutes(ctx) {
       throw new HttpError(503, 'Tất cả tài xế trực tuyến hiện đều đang bận');
     }
 
-    let nearbyDrivers = idleDrivers.filter(d => calculateDistanceKm(d, body.pickup) <= MAX_DRIVER_MATCH_RADIUS_KM);
+    let nearbyDrivers = idleDrivers.filter(driver => isNearPickup(driver, body.pickup));
     if (!nearbyDrivers.length) {
       if (DEMO_SPAWN) {
         const spawned = await callInternalService(
@@ -601,17 +581,12 @@ function createRideRoutes(ctx) {
         throw new HttpError(409, 'Tài xế đang ngoại tuyến (Offline), không thể nhận chuyến');
       }
 
-      // Chống phá điều phối: một tài xế KHÔNG thuộc danh sách ứng viên (không được mời,
-      // không nằm trong bán kính) không được "từ chối hộ" chuyến của người khác.
-      const isCandidateOrNear =
-        (Array.isArray(ride.candidateDriverIds) && ride.candidateDriverIds.includes(targetDriverId)) ||
-        calculateDistanceKm(driverProfile, ride.pickup) <= MAX_DRIVER_MATCH_RADIUS_KM;
-      if (action === 'reject' && !isCandidateOrNear) {
-        throw new HttpError(403, 'Bạn không thuộc phạm vi nhận chuyến này nên không thể từ chối');
-      }
-
+      const invitedOrNearby = isInvitedOrNearPickup(ride, targetDriverId, driverProfile);
       if (action === 'reject') {
-        const nextRide = await offerNextDriverOrCancel(ride, targetDriverId, requestId, 'DRIVER_REJECTED');
+        if (!invitedOrNearby) {
+          throw new HttpError(403, 'Bạn không thuộc phạm vi nhận chuyến này nên không thể từ chối');
+        }
+        const nextRide = await offerNextDriverOrCancel(ride, targetDriverId, requestId);
         const nextDriver = nextRide.offeredDriverId
           ? await callInternalService('driver', '/drivers/' + encodeURIComponent(nextRide.offeredDriverId), 'GET', undefined, undefined, requestId)
               .catch(() => null)
@@ -630,9 +605,7 @@ function createRideRoutes(ctx) {
         );
       }
 
-      const isCandidate = Array.isArray(ride.candidateDriverIds) && ride.candidateDriverIds.includes(targetDriverId);
-      const withinRadius = calculateDistanceKm(driverProfile, ride.pickup) <= MAX_DRIVER_MATCH_RADIUS_KM;
-      if (!isCandidate && !withinRadius) {
+      if (!invitedOrNearby) {
         throw new HttpError(403, 'Điểm đón nằm ngoài phạm vi nhận chuyến của bạn');
       }
 
@@ -720,8 +693,7 @@ function createRideRoutes(ctx) {
         !isDriverBusy &&
         !(r.rejectedDriverIds || []).includes(driverId) &&
         r.passengerDriverId !== driverId &&
-        ((Array.isArray(r.candidateDriverIds) && r.candidateDriverIds.includes(driverId)) ||
-          calculateDistanceKm(requestingDriver, r.pickup) <= MAX_DRIVER_MATCH_RADIUS_KM);
+        isInvitedOrNearPickup(r, driverId, requestingDriver);
 
       rawList = all.filter(r => r.driverId === driverId || canDriverSeeOpenRide(r));
     } else {
