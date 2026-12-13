@@ -1,1 +1,12 @@
-{"name":"cloud-ride","version":"1.0.0","private":true,"scripts":{"start":"node start.js","test":"node --test"},"engines":{"node":">=18"},"dependencies":{"pg":"^8.23.1"}}
+{
+  "name": "cloud-ride",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node start.js",
+    "test": "node --test",
+    "setup:docker": "node setup-docker.js"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": { "pg": "^8.23.1" }
+}

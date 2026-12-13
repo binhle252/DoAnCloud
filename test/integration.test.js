@@ -1,5 +1,6 @@
 const { describe, test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const { connectDrivers, prepareCityDrivers } = require('../test-utils/driver-tabs');
 const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -70,6 +71,7 @@ async function waitForApiHealth(baseUrl) {
 }
 
 function spawnStack(dir, basePort) {
+  prepareCityDrivers(dir);
   return spawn(process.execPath, ['start.js'], {
     cwd: ROOT,
     env: {
@@ -96,6 +98,7 @@ describe('CloudRide backend & integration tests', () => {
     child = spawnStack(dir, 3190);
     const ready = await waitForApiHealth(baseUrl);
     assert.ok(ready, 'Gateway và 4 service phải sẵn sàng');
+    await connectDrivers(baseUrl);
   });
 
   after(async () => {
@@ -173,7 +176,7 @@ describe('CloudRide backend & integration tests', () => {
     assert.equal(shortQuote.distanceKm, 0.5);
     assert.equal(shortQuote.fare, 16000);
 
-    const cust = await loginAs(baseUrl, '0911111111', '123456');
+    const cust = await loginAs(baseUrl, '0398476100', '123456');
 
     const [s1, rideNearD1] = await request(
       baseUrl,
@@ -242,7 +245,7 @@ describe('CloudRide backend & integration tests', () => {
     const [unauthBook] = await request(baseUrl, '/api/rides', { pickup, destination, method: 'demo' });
     assert.equal(unauthBook, 401);
 
-    const drv = await loginAs(baseUrl, '0922222222', '123456');
+    const drv = await loginAs(baseUrl, '0398476103', '123456');
     const [drvBook] = await request(baseUrl, '/api/rides', { pickup, destination, method: 'demo' }, 'POST', drv.headers);
     assert.equal(drvBook, 403);
 
@@ -259,7 +262,7 @@ describe('CloudRide backend & integration tests', () => {
     assert.equal(regOtherStatus, 201);
     const otherHeaders = { authorization: `Bearer ${otherCust.token}` };
 
-    const cust = await loginAs(baseUrl, '0911111111', '123456');
+    const cust = await loginAs(baseUrl, '0398476100', '123456');
 
     const [spoofBook] = await request(
       baseUrl,
@@ -343,7 +346,7 @@ describe('CloudRide backend & integration tests', () => {
     assert.equal(utf8Status, 201);
     assert.equal(utf8User.user.name, utf8Name);
 
-    // Dọn chuyến demo để các ca test sau của demo-customer không bị vướng SINGLE_ACTIVE_RIDE
+    // Dọn chuyến demo để các ca test sau của user1 không bị vướng SINGLE_ACTIVE_RIDE
     await request(baseUrl, `/api/rides/${ride.id}/status`, { status: 'CANCELLED' }, 'PATCH', cust.headers);
   });
 
@@ -351,7 +354,7 @@ describe('CloudRide backend & integration tests', () => {
     const pickup = { lat: 10.772, lng: 106.698 };
     const destination = { lat: 10.785, lng: 106.705 };
 
-    const cust = await loginAs(baseUrl, '0911111111', '123456');
+    const cust = await loginAs(baseUrl, '0398476100', '123456');
     const [, quote] = await request(baseUrl, '/api/quote', { pickup, destination });
 
     const [rideStatus, ride] = await request(
@@ -376,9 +379,10 @@ describe('CloudRide backend & integration tests', () => {
   });
 
   test('trả 404 rõ ràng khi người dùng, tài xế hoặc chuyến đi không tồn tại', async () => {
-    const cust = await loginAs(baseUrl, '0911111111', '123456');
+    const cust = await loginAs(baseUrl, '0398476100', '123456');
 
-    const [userStatus, userBody] = await request(baseUrl, '/api/users/khong-ton-tai');
+    const admin = await loginAs(baseUrl, 'admin', 'admin');
+    const [userStatus, userBody] = await request(baseUrl, '/api/users/khong-ton-tai', undefined, 'GET', admin.headers);
     assert.equal(userStatus, 404);
     assert.equal(userBody.error, 'Không tìm thấy người dùng');
 
@@ -436,7 +440,7 @@ describe('CloudRide backend & integration tests', () => {
     assert.equal(samePointStatus, 400);
     assert.equal(samePointBody.error, 'Điểm đón và điểm đến không được trùng nhau');
 
-    const cust = await loginAs(baseUrl, '0911111111', '123456');
+    const cust = await loginAs(baseUrl, '0398476100', '123456');
 
     const [badMethodStatus, badMethodBody] = await request(
       baseUrl,
@@ -483,6 +487,35 @@ describe('CloudRide backend & integration tests', () => {
 });
 
 describe('CloudRide persistence & fault isolation', () => {
+  test('ID tăng theo từng bảng, không dùng lại số đã cấp trước khi dịch vụ dừng', async t => {
+    const { createStore } = require('../storage');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudride-counters-'));
+    const original = process.env.DATA_DIR;
+    process.env.DATA_DIR = dir;
+    t.after(() => {
+      if (original === undefined) delete process.env.DATA_DIR;
+      else process.env.DATA_DIR = original;
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    for (const [service, prefix] of Object.entries({ user: 'user', driver: 'd', ride: 'ride', payment: 'payment' })) {
+      const initial = [{ id: prefix + '10' }, { id: prefix + '2' }];
+      const store = createStore(service, initial);
+      await store.init();
+      const rows = await Promise.all([1, 2].map(i => store.insert({ rideId: 'ride' + i })));
+      assert.deepEqual(rows.map(x => x.id), [prefix + '11', prefix + '12']);
+      assert.equal(await store.nextId(), prefix + '13');
+      await store.close();
+
+      const restarted = createStore(service);
+      await restarted.init();
+      assert.equal(await restarted.nextId(), prefix + '14');
+      assert.deepEqual(await restarted.findById(prefix + '12'), rows[1]);
+      await assert.rejects(restarted.insert({ id: prefix + '12', rideId: 'ride3' }), /Trùng ID/);
+      await restarted.close();
+    }
+  });
+
   test('dữ liệu user và ride được lưu bền vững sau khi khởi động lại hệ thống', async () => {
     const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudride-persist-'));
     const persistUrl = 'http://localhost:3195';
@@ -492,6 +525,7 @@ describe('CloudRide persistence & fault isolation', () => {
 
     try {
       assert.ok(await waitForApiHealth(persistUrl));
+      await connectDrivers(persistUrl);
       const [regStatus, reg] = await request(persistUrl, '/api/auth/register', {
         name: 'Lan',
         phone: '0933111222',
@@ -499,6 +533,7 @@ describe('CloudRide persistence & fault isolation', () => {
         role: 'customer'
       });
       assert.equal(regStatus, 201);
+      assert.equal(reg.user.id, 'user15');
       const authHeaders = { authorization: `Bearer ${reg.token}` };
 
       const [rideStatus, ride] = await request(
@@ -513,19 +548,32 @@ describe('CloudRide persistence & fault isolation', () => {
         authHeaders
       );
       assert.equal(rideStatus, 200);
+      assert.equal(ride.id, 'ride1');
+      assert.equal(ride.shortCode, 'CR-1');
+      assert.equal(ride.payment.id, 'payment1');
+      assert.equal(ride.payment.rideId, ride.id);
+      assert.equal(ride.userId, reg.user.id);
 
       await stopProcessTree(first);
       first = null;
 
       second = spawnStack(persistDir, 3230);
       assert.ok(await waitForApiHealth(secondUrl));
+      // Dữ liệu chuyến còn trên đĩa, kết nối các tab phải được thiết lập lại.
+      await connectDrivers(secondUrl);
 
-      const [userAfterStatus, userAfter] = await request(secondUrl, `/api/users/${reg.user.id}`);
+      const relogged = await loginAs(secondUrl, '0933111222', 'password123');
+      const [userAfterStatus, userAfter] = await request(
+        secondUrl, '/api/users/' + reg.user.id, undefined, 'GET', relogged.headers
+      );
       assert.equal(userAfterStatus, 200);
       assert.equal(userAfter.name, 'Lan');
 
-      // Khởi động lại không có AUTH_SECRET cố định -> đăng nhập lại để lấy token mới của phiên mới
-      const relogged = await loginAs(secondUrl, '0933111222', 'password123');
+      const signups = await Promise.all([0, 1, 2].map(i => request(secondUrl, '/api/auth/register', {
+        phone: '093311123' + i, name: 'Khách ' + i, password: 'password123', role: 'customer'
+      })));
+      assert.ok(signups.every(([status]) => status === 201));
+      assert.deepEqual(signups.map(([, data]) => data.user.id).sort(), ['user16', 'user17', 'user18']);
       const [rideAfterStatus, rideAfter] = await request(
         secondUrl,
         `/api/rides/${ride.id}`,
@@ -547,6 +595,7 @@ describe('CloudRide persistence & fault isolation', () => {
 
   test('báo lỗi 503 rõ ràng và không lưu chuyến mồ côi khi Payment Service gặp sự cố', async () => {
     const faultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudride-fault-'));
+    prepareCityDrivers(faultDir);
     const faultUrl = 'http://localhost:3210';
     const env = {
       ...process.env,
@@ -579,12 +628,13 @@ describe('CloudRide persistence & fault isolation', () => {
       assert.equal(pubHealth.services, undefined);
 
       const adm = await loginAs(faultUrl, 'admin', 'admin');
+      await connectDrivers(faultUrl);
       const [healthStatus, health] = await request(faultUrl, '/api/health', undefined, 'GET', adm.headers);
       assert.equal(healthStatus, 503);
       assert.equal(health.status, 'degraded');
       assert.equal(health.services.payment, 'unreachable');
 
-      const cust = await loginAs(faultUrl, '0911111111', '123456');
+      const cust = await loginAs(faultUrl, '0398476100', '123456');
       const [bookStatus, bookBody] = await request(
         faultUrl,
         '/api/rides',
@@ -648,6 +698,7 @@ describe('CloudRide Heroku boot & internal token security', () => {
 
   test('INTERNAL_TOKEN chặn gọi thẳng cả 4 service nội bộ (403) nhưng cho phép qua Gateway (200)', async () => {
     const secDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudride-token-'));
+    prepareCityDrivers(secDir);
     const gwUrl = 'http://localhost:3220';
     const userDirectUrl = 'http://localhost:3221';
     const driverDirectUrl = 'http://localhost:3222';
@@ -673,6 +724,7 @@ describe('CloudRide Heroku boot & internal token security', () => {
 
     try {
       assert.ok(await waitForApiHealth(gwUrl));
+      await connectDrivers(gwUrl);
 
       const [uStatus, uBody] = await request(userDirectUrl, '/users', { name: 'Direct' });
       assert.equal(uStatus, 403);
@@ -697,7 +749,7 @@ describe('CloudRide Heroku boot & internal token security', () => {
       assert.equal(rStatus, 403);
       assert.equal(rBody.error, 'Truy cập bị từ chối (dịch vụ nội bộ)');
 
-      const cust = await loginAs(gwUrl, '0911111111', '123456');
+      const cust = await loginAs(gwUrl, '0398476100', '123456');
 
       const [gwDriversStatus, drivers] = await request(gwUrl, '/api/drivers');
       assert.equal(gwDriversStatus, 200);

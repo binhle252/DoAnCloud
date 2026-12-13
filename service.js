@@ -20,6 +20,7 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { createStore } = require('./storage.js');
+const { createDemoDrivers, createDemoUsers } = require('./services/demo-data.js');
 const {
   hashPassword,
   verifyPassword,
@@ -32,6 +33,7 @@ const { createUserRoutes } = require('./services/user.js');
 const { createDriverRoutes } = require('./services/driver.js');
 const { createPaymentRoutes } = require('./services/payment.js');
 const { createRideRoutes } = require('./services/ride.js');
+const { parseRequestUrl } = require('./http-utils');
 
 // ==================== 1. CẤU HÌNH, STATE MACHINE & DỮ LIỆU MẪU ====================
 
@@ -46,26 +48,25 @@ const SIM_SPEED_MULTIPLIER = Number(process.env.SIM_SPEED_MULTIPLIER || 10);
 const DEMO_AUTO_ACCEPT = process.env.DEMO_AUTO_ACCEPT === '1';
 const DEMO_AUTO_ACCEPT_DELAY_MS = Number(process.env.DEMO_AUTO_ACCEPT_DELAY_MS || 4000);
 const MAX_RIDE_DISTANCE_KM = Number(process.env.MAX_RIDE_DISTANCE_KM || 50);
-const MAX_DRIVER_MATCH_RADIUS_KM = Number(process.env.MAX_DRIVER_MATCH_RADIUS_KM || 15);
-const DEMO_SPAWN = process.env.DEMO_SPAWN !== '0';
+const MAX_DRIVER_MATCH_RADIUS_KM = Number(process.env.MAX_DRIVER_MATCH_RADIUS_KM || 5);
+const DEMO_SPAWN = process.env.DEMO_SPAWN === '1';
 
 // Khóa kênh nội bộ: bắt buộc có. Nếu thiếu biến môi trường, tự sinh token ngẫu nhiên cho
 // phiên này — hệ thống không bao giờ chạy "không khóa" (kẻ ngoài gọi thẳng cổng 3001-3004 sẽ bị 403).
 // Lưu ý: các dịch vụ gọi nhau cần CHUNG một INTERNAL_TOKEN (npm start tự sinh chung cho 5 tiến trình).
 const INTERNAL_TOKEN = (process.env.INTERNAL_TOKEN || '').trim() || crypto.randomBytes(24).toString('hex');
 const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || 'admin').trim();
-const _adminPassRaw = (process.env.ADMIN_PASSWORD || '').trim();
-const ADMIN_PASSWORD = _adminPassRaw || 'admin';
+const ADMIN_PASSWORD = (process.env.ADMIN_PASSWORD || '').trim() || 'admin';
+const DEMO_PASSWORD = (process.env.DEMO_PASSWORD || '').trim() || '123456';
+const serviceName = process.argv[2];
 if (
-  !_adminPassRaw &&
+  serviceName === 'user' && (ADMIN_PASSWORD === 'admin' || DEMO_PASSWORD === '123456') &&
   (Boolean(process.env.DYNO) || process.env.REQUIRE_POSTGRES === '1' || process.env.NODE_ENV === 'production')
 ) {
   console.warn(
-    '[security] ADMIN_PASSWORD chưa đặt -> đang dùng mật khẩu demo mặc định. ' +
-      'Khuyến nghị đặt biến môi trường ADMIN_PASSWORD riêng khi vận hành thực tế.'
+    '[security] Còn mật khẩu mẫu. Đặt ADMIN_PASSWORD và DEMO_PASSWORD riêng trước khi mở ứng dụng công khai.'
   );
 }
-const serviceName = process.argv[2];
 
 if ((process.env.INTERNAL_TOKEN || '').trim() === '') {
   console.warn(
@@ -101,78 +102,15 @@ const DRIVER_BUSY_STATUSES = new Set(['ASSIGNED', 'ARRIVED', 'IN_PROGRESS']);
 
 const routeService = createRouteService();
 
-const defaults = {
-  user: [
-    {
-      id: 'demo-customer',
-      name: 'Nguyễn Văn Khách',
-      phone: '0911111111',
-      role: 'customer',
-      passwordHash: hashPassword('123456', 'cloudride-salt-customer')
-    },
-    {
-      id: 'demo-driver-d1',
-      name: 'Nguyễn Minh',
-      phone: '0922222222',
-      role: 'driver',
-      driverId: 'd1',
-      passwordHash: hashPassword('123456', 'cloudride-salt-driver-d1')
-    },
-    {
-      id: 'demo-driver-d2',
-      name: 'Trần An',
-      phone: '0922222223',
-      role: 'driver',
-      driverId: 'd2',
-      passwordHash: hashPassword('123456', 'cloudride-salt-driver-d2')
-    },
-    {
-      id: 'default-admin',
-      name: 'Quản trị viên',
-      username: ADMIN_USERNAME,
-      role: 'admin',
-      passwordHash: hashPassword(ADMIN_PASSWORD, 'cloudride-salt-admin-default')
-    }
-  ],
-  ride: [],
-  payment: [],
-  driver: [
-    {
-      id: 'd1',
-      name: 'Nguyễn Minh',
-      vehicle: 'Honda Vision',
-      plate: '59-A1 234.56',
-      lat: 10.7805,
-      lng: 106.6951,
-      approvalStatus: 'approved',
-      isOnline: true
-    },
-    {
-      id: 'd2',
-      name: 'Trần An',
-      vehicle: 'Yamaha Grande',
-      plate: '59-B2 456.78',
-      lat: 10.768,
-      lng: 106.688,
-      approvalStatus: 'approved',
-      isOnline: true
-    },
-    {
-      id: 'd3',
-      name: 'Lê Quốc Bảo',
-      vehicle: 'Honda Air Blade',
-      plate: '59-C3 789.01',
-      lat: 10.732,
-      lng: 106.721,
-      approvalStatus: 'pending',
-      isOnline: false
-    }
-  ]
+const initialRecords = {
+  user: () => createDemoUsers(hashPassword, ADMIN_USERNAME, ADMIN_PASSWORD, DEMO_PASSWORD),
+  driver: createDemoDrivers,
+  ride: () => [],
+  payment: () => []
 };
+if (!Object.hasOwn(initialRecords, serviceName)) throw Error('Unknown service');
 
-if (!defaults[serviceName]) throw Error('Unknown service');
-
-const store = createStore(serviceName, defaults[serviceName]);
+const store = createStore(serviceName, initialRecords[serviceName]());
 
 const urls = {
   user: normalizeBaseUrl(process.env.USER_URL, 'http://localhost:3001'),
@@ -196,15 +134,6 @@ class HttpError extends Error {
 
 const hasControlChars = text => /[\x00-\x1F\x7F]/.test(text);
 const normalizePlate = plate => String(plate || '').trim().replace(/\s+/g, ' ').toUpperCase();
-
-function sanitizePublicUser(user) {
-  if (!user) return null;
-  return {
-    id: user.id,
-    name: user.name,
-    role: user.role || 'customer'
-  };
-}
 
 function normalizeDriver(driver) {
   if (!driver) return null;
@@ -494,7 +423,15 @@ function computeSimulatedDriverPos(ride, driver = null) {
 }
 
 async function resolveDriversMap(rides, requestId = '') {
-  const allDrivers = await callInternalService('driver', '/drivers', 'GET', undefined, undefined, requestId);
+  if (!rides.some(ride => ride.driverId || ride.offeredDriverId)) return new Map();
+  let allDrivers;
+  try {
+    allDrivers = await callInternalService('driver', '/drivers', 'GET', undefined, undefined, requestId);
+  } catch (error) {
+    // Hồ sơ chỉ bổ sung cho lịch sử. Khi Driver gián đoạn vẫn trả dữ liệu của Ride.
+    if (error.status >= 500) return new Map();
+    throw error;
+  }
   const map = new Map(allDrivers.map(driver => [driver.id, driver]));
 
   const targetIds = [
@@ -527,7 +464,6 @@ async function resolveDriversMap(rides, requestId = '') {
 // ==================== 3. KẾT NỐI ROUTE CỦA 4 MICROSERVICE ====================
 
 const sharedContext = {
-  crypto,
   store,
   HttpError,
   sendJson,
@@ -535,7 +471,6 @@ const sharedContext = {
   callInternalService,
   hasControlChars,
   normalizePlate,
-  sanitizePublicUser,
   normalizeDriver,
   sanitizeDriverForRide,
   createEventRecord,
@@ -578,10 +513,11 @@ const routeHandlers = {
 
 const server = http.createServer(async (req, res) => {
   const startTime = Date.now();
-  const requestUrl = new URL(req.url, 'http://localhost');
-  const parts = requestUrl.pathname.split('/').filter(Boolean);
   const requestId =
     (typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()) || '';
+  const requestUrl = parseRequestUrl(req.url);
+  if (!requestUrl) return sendJson(res, 400, { error: 'Đường dẫn không hợp lệ' }, requestId);
+  const parts = requestUrl.pathname.split('/').filter(Boolean);
 
   res.on('finish', () => {
     if (requestUrl.pathname !== '/health') {

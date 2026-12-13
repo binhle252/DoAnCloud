@@ -28,16 +28,20 @@ jobs:
           node --check boot.js
           node --check storage.js
           node --check start.js
+          node --check setup-docker.js
           node --check gateway.js
+          node --check http-utils.js
           node --check places.js
           node --check routing.js
           node --check service.js
+          node --check services/demo-data.js
           node --check services/user.js
           node --check services/driver.js
           node --check services/payment.js
           node --check services/ride.js
           node --check public/app.js
           node --check public/portal.js
+          node --check test-utils/driver-tabs.js
           node --check test/integration.test.js
           node --check test/lifecycle-auth.test.js
           node --check test/hardening.test.js

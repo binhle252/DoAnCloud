@@ -6,10 +6,11 @@ services:
     environment:
       PORT: 3001
       DATA_DIR: /data
-      # Mặc định dùng chung khóa phát triển cục bộ; khuyến nghị đặt trong .env khi chạy thật.
-      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
-      AUTH_SECRET: ${AUTH_SECRET:-dev-compose-auth-secret}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
+      # Chạy npm run setup:docker một lần để sinh hai khóa riêng cho máy này.
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?Run npm run setup:docker}
+      AUTH_SECRET: ${AUTH_SECRET:?Run npm run setup:docker}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-}
       DRIVER_URL: http://driver:3002
     volumes: ["user_data:/data"]
     healthcheck:
@@ -26,8 +27,8 @@ services:
     environment:
       PORT: 3002
       DATA_DIR: /data
-      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
-      AUTH_SECRET: ${AUTH_SECRET:-dev-compose-auth-secret}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?Run npm run setup:docker}
+      AUTH_SECRET: ${AUTH_SECRET:?Run npm run setup:docker}
       DRIVER_LOCATION_COOLDOWN_MS: ${DRIVER_LOCATION_COOLDOWN_MS:-5000}
       RIDE_URL: http://ride:3004
     volumes: ["driver_data:/data"]
@@ -45,8 +46,8 @@ services:
     environment:
       PORT: 3003
       DATA_DIR: /data
-      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
-      AUTH_SECRET: ${AUTH_SECRET:-dev-compose-auth-secret}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?Run npm run setup:docker}
+      AUTH_SECRET: ${AUTH_SECRET:?Run npm run setup:docker}
     volumes: ["payment_data:/data"]
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
@@ -62,15 +63,15 @@ services:
     environment:
       PORT: 3004
       DATA_DIR: /data
-      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
-      AUTH_SECRET: ${AUTH_SECRET:-dev-compose-auth-secret}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?Run npm run setup:docker}
+      AUTH_SECRET: ${AUTH_SECRET:?Run npm run setup:docker}
       USER_URL: http://user:3001
       DRIVER_URL: http://driver:3002
       PAYMENT_URL: http://payment:3003
       DEMO_AUTO_ACCEPT: ${DEMO_AUTO_ACCEPT:-0}
-      DEMO_SPAWN: ${DEMO_SPAWN:-1}
+      DEMO_SPAWN: ${DEMO_SPAWN:-0}
       SINGLE_ACTIVE_RIDE: ${SINGLE_ACTIVE_RIDE:-1}
-      MAX_DRIVER_MATCH_RADIUS_KM: ${MAX_DRIVER_MATCH_RADIUS_KM:-15}
+      MAX_DRIVER_MATCH_RADIUS_KM: ${MAX_DRIVER_MATCH_RADIUS_KM:-5}
       MAX_RIDE_DISTANCE_KM: ${MAX_RIDE_DISTANCE_KM:-50}
       SIM_SPEED_MULTIPLIER: ${SIM_SPEED_MULTIPLIER:-10}
       OFFER_TIMEOUT_MS: ${OFFER_TIMEOUT_MS:-45000}
@@ -96,8 +97,8 @@ services:
     ports: ["3000:3000"]
     environment:
       PORT: 3000
-      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-compose-internal-token}
-      AUTH_SECRET: ${AUTH_SECRET:-dev-compose-auth-secret}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?Run npm run setup:docker}
+      AUTH_SECRET: ${AUTH_SECRET:?Run npm run setup:docker}
       ENABLE_DEMO_LOGIN: ${ENABLE_DEMO_LOGIN:-true}
       USER_URL: http://user:3001
       DRIVER_URL: http://driver:3002

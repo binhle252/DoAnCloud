@@ -6,7 +6,6 @@
 
 function createDriverRoutes(ctx) {
   const {
-    crypto,
     store,
     HttpError,
     sendJson,
@@ -16,8 +15,46 @@ function createDriverRoutes(ctx) {
     normalizePlate,
     normalizeDriver,
     isValidPoint,
-    constants: { DRIVER_BUSY_STATUSES, DRIVER_LOCATION_COOLDOWN_MS }
+    constants: { DRIVER_LOCATION_COOLDOWN_MS }
   } = ctx;
+
+  const changingDriverState = new Set();
+  const defaultPin = { lat: 10.775, lng: 106.7 };
+
+  // isOnline trong kho là lựa chọn nhận chuyến. Chỉ tính tài xế có ít nhất
+  // một tab còn liên lạc. Khởi động lại Driver không làm xe cũ tự xuất hiện.
+  const presenceTtl = Number(process.env.DRIVER_PRESENCE_TTL_MS) || 75000;
+  const driverTabs = new Map();
+
+  function liveProfile(record) {
+    const driver = normalizeDriver(record);
+    if (!driver?.isOnline) return driver;
+    const tabs = driverTabs.get(driver.id);
+    const online = tabs && [...tabs.values()].some(tab => tab.active && tab.expiresAt > Date.now());
+    return { ...driver, isOnline: Boolean(online) };
+  }
+
+  function handlePresence(req, res, driverId, body, requestId) {
+    const actor = requireAuth(req, ['driver']);
+    if (actor.driverId !== driverId) throw new HttpError(403, 'Chỉ được cập nhật kết nối của chính mình');
+    const { tabId, active } = body;
+    if (typeof tabId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(tabId) || typeof active !== 'boolean') {
+      throw new HttpError(400, 'Thông tin kết nối không hợp lệ');
+    }
+    const tabs = driverTabs.get(driverId) || new Map();
+    const previous = tabs.get(tabId);
+    // Giữ dấu đóng tạm thời để gói tin đến trễ không mở lại tab cũ.
+    if (previous?.active === false) return sendJson(res, 200, { active: false }, requestId);
+    if (previous) clearTimeout(previous.timer);
+    const timer = setTimeout(() => {
+      tabs.delete(tabId);
+      if (!tabs.size) driverTabs.delete(driverId);
+    }, presenceTtl);
+    timer.unref();
+    tabs.set(tabId, { active, timer, expiresAt: Date.now() + presenceTtl });
+    driverTabs.set(driverId, tabs);
+    return sendJson(res, 200, { active }, requestId);
+  }
 
   // Che thông tin riêng tư của tài xế khi trả về cho người lạ qua Gateway:
   // không tọa độ GPS, không biển số, không mốc thời gian định vị.
@@ -48,23 +85,44 @@ function createDriverRoutes(ctx) {
     }
   }
 
-  async function fetchDriverRides(driverId, requestId) {
-    const rides = await callInternalService(
-      'ride',
-      '/rides?driverId=' + encodeURIComponent(driverId),
-      'GET',
-      undefined,
-      undefined,
-      requestId
-    );
-    return Array.isArray(rides) ? rides : [];
+  async function saveDriverState(driverId, requestId, requireIdle, update) {
+    if (changingDriverState.has(driverId)) {
+      throw new HttpError(409, 'Trạng thái tài xế đang được cập nhật');
+    }
+    // Trong khi hỏi Ride và lưu thay đổi, chưa cho phép nhận thêm chuyến.
+    changingDriverState.add(driverId);
+    try {
+      if (requireIdle) {
+        const state = await callInternalService(
+          'ride',
+          '/rides?driverId=' + encodeURIComponent(driverId) + '&busyOnly=1',
+          'GET',
+          undefined,
+          undefined,
+          requestId
+        );
+        if (state.busy !== false) {
+          throw new HttpError(409, 'Tài xế đang nhận hoặc thực hiện chuyến. Vui lòng kết thúc chuyến trước.');
+        }
+      }
+      return await store.update(driverId, update);
+    } finally {
+      changingDriverState.delete(driverId);
+    }
   }
 
   async function handleListDrivers(req, res, requestUrl, requestId) {
-    const allDrivers = (await store.list()).map(normalizeDriver);
+    const allDrivers = (await store.list()).map(liveProfile);
     if (requestUrl.searchParams.get('includeAll') === '1') {
       requireAuth(req, ['admin']);
-      sendJson(res, 200, allDrivers, requestId);
+      // Hồ sơ đăng ký qua web có ghim khởi tạo để mở bản đồ. Ghim này
+      // chưa phải vị trí do tài xế cung cấp, kể cả với hồ sơ cũ.
+      const profiles = allDrivers.map(driver => {
+        const initialPin = driver.createdAt && !driver.locationUpdatedAt &&
+          driver.lat === defaultPin.lat && driver.lng === defaultPin.lng;
+        return initialPin ? { ...driver, lat: null, lng: null } : driver;
+      });
+      sendJson(res, 200, profiles, requestId);
       return true;
     }
 
@@ -78,7 +136,7 @@ function createDriverRoutes(ctx) {
     // Lời gọi nội bộ (ride service điều phối, không header Authorization) giữ nguyên tọa độ.
     if (req.headers['x-via-gateway'] === '1') {
       const viewer = req.headers.authorization ? tryRequireAuth(req) : null;
-      const canSeeAll = viewer && (viewer.role === 'admin' || viewer.role === 'driver');
+      const canSeeAll = viewer?.role === 'admin';
       const payload = canSeeAll ? result : result.map(sanitizeDriverPublic);
       sendJson(res, 200, payload, requestId);
       return true;
@@ -89,7 +147,7 @@ function createDriverRoutes(ctx) {
   }
 
   async function handleGetDriver(req, res, driverId, requestId) {
-    const driver = normalizeDriver(await store.findById(driverId));
+    const driver = liveProfile(await store.findById(driverId));
     if (!driver) throw new HttpError(404, 'Không tìm thấy tài xế');
 
     // Qua Gateway: kiểm tra quyền trước khi trả tọa độ GPS. Người lạ (không token hoặc
@@ -127,12 +185,12 @@ function createDriverRoutes(ctx) {
 
     const hasCoords = isValidPoint({ lat: body.lat, lng: body.lng });
     const created = await store.insert({
-      id: 'd-' + crypto.randomUUID().slice(0, 8),
       name: driverName,
       vehicle,
       plate,
-      lat: hasCoords ? body.lat : 10.775,
-      lng: hasCoords ? body.lng : 106.7,
+      lat: hasCoords ? body.lat : defaultPin.lat,
+      lng: hasCoords ? body.lng : defaultPin.lng,
+      locationUpdatedAt: hasCoords ? new Date().toISOString() : null,
       approvalStatus: 'pending',
       isOnline: false,
       createdAt: new Date().toISOString()
@@ -156,19 +214,13 @@ function createDriverRoutes(ctx) {
       throw new HttpError(403, 'Chỉ tài xế đã được duyệt mới có thể bật trực tuyến');
     }
 
-    if (!body.isOnline) {
-      const driverRides = await fetchDriverRides(driverId, requestId);
-      if (driverRides.some(ride => ride.driverId === driverId && DRIVER_BUSY_STATUSES.has(ride.status))) {
-        throw new HttpError(409, 'Không thể tắt trực tuyến khi đang trong chuyến đi');
+    const updated = await saveDriverState(driverId, requestId, !body.isOnline, current => {
+      if (normalizeDriver(current).approvalStatus !== 'approved') {
+        throw new HttpError(403, 'Tài xế chưa được duyệt hoặc đang bị khóa');
       }
-    }
-
-    const updated = await store.update(driverId, current => ({
-      ...current,
-      isOnline: body.isOnline,
-      availabilityUpdatedAt: new Date().toISOString()
-    }));
-    sendJson(res, 200, normalizeDriver(updated), requestId);
+      return { ...current, isOnline: body.isOnline, availabilityUpdatedAt: new Date().toISOString() };
+    });
+    sendJson(res, 200, liveProfile(updated), requestId);
     return true;
   }
 
@@ -180,14 +232,7 @@ function createDriverRoutes(ctx) {
       throw new HttpError(400, 'Trạng thái duyệt tài xế không hợp lệ');
     }
 
-    if (nextStatus === 'locked') {
-      const driverRides = await fetchDriverRides(driverId, requestId);
-      if (driverRides.some(ride => ride.driverId === driverId && ride.status === 'IN_PROGRESS')) {
-        throw new HttpError(409, 'Không thể khóa tài xế đang trong chuyến đi');
-      }
-    }
-
-    const updated = await store.update(driverId, current => {
+    const updated = await saveDriverState(driverId, requestId, nextStatus !== 'approved', current => {
       const next = {
         ...current,
         approvalStatus: nextStatus,
@@ -212,7 +257,7 @@ function createDriverRoutes(ctx) {
       return next;
     });
     if (!updated) throw new HttpError(404, 'Không tìm thấy tài xế');
-    sendJson(res, 200, normalizeDriver(updated), requestId);
+    sendJson(res, 200, liveProfile(updated), requestId);
     return true;
   }
 
@@ -250,7 +295,7 @@ function createDriverRoutes(ctx) {
       delete next.note;
       return next;
     });
-    sendJson(res, 200, normalizeDriver(updated), requestId);
+    sendJson(res, 200, liveProfile(updated), requestId);
     return true;
   }
 
@@ -269,18 +314,25 @@ function createDriverRoutes(ctx) {
       throw new HttpError(400, 'Tọa độ tài xế không hợp lệ');
     }
 
-    const nowMs = Date.now();
-    const updated = await store.update(driverId, current => ({
-      ...current,
-      lat: body.lat,
-      lng: body.lng,
-      locationUpdatedAt: new Date(nowMs).toISOString(),
-      locationCooldownUntil:
-        DRIVER_LOCATION_COOLDOWN_MS > 0
-          ? new Date(nowMs + DRIVER_LOCATION_COOLDOWN_MS).toISOString()
-          : null
-    }));
-    sendJson(res, 200, normalizeDriver(updated), requestId);
+    // Khi đã nhận chuyến, Ride mô phỏng vị trí theo tuyến. Không cho kéo
+    // ghim đổi điểm xuất phát trong lúc tính đường hoặc đang chở khách.
+    const updated = await saveDriverState(driverId, requestId, true, current => {
+      if (actor.role === 'driver' && normalizeDriver(current).approvalStatus !== 'approved') {
+        throw new HttpError(403, 'Tài khoản tài xế chưa được duyệt hoặc đang bị khóa');
+      }
+      const nowMs = Date.now();
+      return {
+        ...current,
+        lat: body.lat,
+        lng: body.lng,
+        locationUpdatedAt: new Date(nowMs).toISOString(),
+        locationCooldownUntil:
+          DRIVER_LOCATION_COOLDOWN_MS > 0
+            ? new Date(nowMs + DRIVER_LOCATION_COOLDOWN_MS).toISOString()
+            : null
+      };
+    });
+    sendJson(res, 200, liveProfile(updated), requestId);
     return true;
   }
 
@@ -300,20 +352,31 @@ function createDriverRoutes(ctx) {
 
     for (let i = 0; i < targetIds.length; i++) {
       const driverId = targetIds[i];
-      const existing = normalizeDriver(await store.findById(driverId));
+      const existing = liveProfile(await store.findById(driverId));
       if (!existing || existing.approvalStatus !== 'approved' || !existing.isOnline) continue;
 
       const offset = offsets[i % offsets.length];
       const nextLat = Number(clamp(body.pickup.lat + offset.dLat, -89.9, 89.9).toFixed(6));
       const nextLng = Number(clamp(body.pickup.lng + offset.dLng, -179.9, 179.9).toFixed(6));
-      const updated = await store.update(driverId, current => ({
-        ...current,
-        lat: nextLat,
-        lng: nextLng,
-        locationUpdatedAt: new Date().toISOString(),
-        locationCooldownUntil: null
-      }));
-      if (updated) spawned.push(normalizeDriver(updated));
+      try {
+        const updated = await saveDriverState(driverId, requestId, true, current => {
+          const driver = liveProfile(current);
+          if (!driver.isOnline || driver.approvalStatus !== 'approved') {
+            throw new HttpError(409, 'Tài xế không còn sẵn sàng');
+          }
+          return {
+            ...current,
+            lat: nextLat,
+            lng: nextLng,
+            locationUpdatedAt: new Date().toISOString(),
+            locationCooldownUntil: null
+          };
+        });
+        if (updated) spawned.push(liveProfile(updated));
+      } catch (error) {
+        // Tài xế vừa nhận chuyến hoặc đổi trạng thái thì xét người tiếp theo.
+        if (error.status !== 409) throw error;
+      }
     }
 
     sendJson(res, 200, spawned, requestId);
@@ -327,10 +390,17 @@ function createDriverRoutes(ctx) {
       return await handleListDrivers(req, res, requestUrl, requestId);
     }
     if (req.method === 'GET' && parts[0] === 'drivers' && parts[1] && !parts[2]) {
+      if (!viaGateway && requestUrl.searchParams.get('forOffer') === '1' && changingDriverState.has(parts[1])) {
+        throw new HttpError(409, 'Trạng thái tài xế đang được cập nhật');
+      }
       return await handleGetDriver(req, res, parts[1], requestId);
     }
     if (req.method === 'POST' && requestUrl.pathname === '/drivers') {
       return await handleCreateDriver(req, res, body, viaGateway, requestId);
+    }
+    if (req.method === 'POST' && parts[0] === 'drivers' && parts[1] && parts[2] === 'presence') {
+      handlePresence(req, res, parts[1], body, requestId);
+      return true;
     }
     if (req.method === 'PATCH' && parts[0] === 'drivers' && parts[1] && parts[2] === 'availability') {
       return await handleUpdateAvailability(req, res, parts[1], body, requestId);

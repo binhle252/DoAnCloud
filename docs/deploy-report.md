@@ -51,7 +51,8 @@ Chạy từng lệnh (lưu ý PowerShell 5.1 dùng `;` hoặc chạy từng dòn
 
 ```powershell
 git clone https://github.com/binhle252/DoAnCloud.git
-cd DoAnCloud
+Set-Location DoAnCloud
+npm run setup:docker
 docker compose up --build -d
 docker compose ps
 curl.exe http://localhost:3000/api/health
@@ -60,7 +61,7 @@ curl.exe http://localhost:3000/api/health
 ### Các ca kiểm thử xác minh trên Docker
 
 1. **Mở ứng dụng, đăng nhập và đặt chuyến (`cash` và `demo`) qua Gateway:**
-   - Truy cập `http://localhost:3000`, đăng nhập bằng tài khoản khách mẫu `0911111111` / `123456` trên cổng Đăng nhập bắt buộc, chọn điểm đón/điểm đến và kiểm tra báo giá OSRM rồi đặt thử chuyến `cash` và `demo`; kiểm tra tab **Tài xế** (`0922222222` / `123456`) và tab **Quản trị và Hệ thống** (`admin` / `admin`).
+   - Truy cập `http://localhost:3000`, mở tab tài xế `0398476103` và kiểm tra trạng thái trực tuyến. Mở tab khách `0398476100`, chọn điểm đón gần 97 Man Thiện rồi kiểm tra giá và đặt xe. Mật khẩu mẫu cho cả hai tài khoản là `123456`. Kiểm tra kết quả ở tab **Quản trị và Hệ thống**.
 2. **Xác nhận `Payment Service` không bị mở trực tiếp qua Gateway (`404`) và `/api/rides` yêu cầu đăng nhập (`401`):**
    ```powershell
    curl.exe -i -X POST http://localhost:3000/api/payments -H "Content-Type: application/json" -d "{\"rideId\":\"r1\",\"amount\":16000,\"method\":\"demo\"}"
@@ -118,10 +119,10 @@ heroku config:set SERVICE=driver REQUIRE_POSTGRES=1 DATABASE_URL="<NEON_DRIVER_D
 heroku config:set SERVICE=payment REQUIRE_POSTGRES=1 DATABASE_URL="<NEON_PAYMENT_DB_URL>" INTERNAL_TOKEN="$internalToken" AUTH_SECRET="$authSecret" -a n22dccn070-cloudride-payment
 
 # 2. Cấu hình cho ride (kèm thông số điều phối mặc định có thể tinh chỉnh qua env)
-heroku config:set SERVICE=ride REQUIRE_POSTGRES=1 DATABASE_URL="<NEON_RIDE_DB_URL>" INTERNAL_TOKEN="$internalToken" AUTH_SECRET="$authSecret" OFFER_TIMEOUT_MS=45000 DEMO_SPAWN=1 MAX_DRIVER_MATCH_RADIUS_KM=15 MAX_RIDE_DISTANCE_KM=50 SIM_SPEED_MULTIPLIER=10 USER_URL="https://n22dccn070-cloudride-user-061470b70e33.herokuapp.com" DRIVER_URL="https://n22dccn070-cloudride-driver-849efd94f8ce.herokuapp.com" PAYMENT_URL="https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com" -a n22dccn070-cloudride-ride
+heroku config:set SERVICE=ride REQUIRE_POSTGRES=1 DATABASE_URL="<NEON_RIDE_DB_URL>" INTERNAL_TOKEN="$internalToken" AUTH_SECRET="$authSecret" OFFER_TIMEOUT_MS=45000 DEMO_SPAWN=0 MAX_DRIVER_MATCH_RADIUS_KM=5 MAX_RIDE_DISTANCE_KM=50 SIM_SPEED_MULTIPLIER=10 USER_URL="https://n22dccn070-cloudride-user-061470b70e33.herokuapp.com" DRIVER_URL="https://n22dccn070-cloudride-driver-849efd94f8ce.herokuapp.com" PAYMENT_URL="https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com" -a n22dccn070-cloudride-ride
 
 # 3. Cấu hình cho gateway
-heroku config:set SERVICE=gateway INTERNAL_TOKEN="$internalToken" USER_URL="https://n22dccn070-cloudride-user-061470b70e33.herokuapp.com" DRIVER_URL="https://n22dccn070-cloudride-driver-849efd94f8ce.herokuapp.com" PAYMENT_URL="https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com" RIDE_URL="https://n22dccn070-cloudride-ride-1b1aea4d76a5.herokuapp.com" -a n22dccn070-cloudride-gateway
+heroku config:set SERVICE=gateway INTERNAL_TOKEN="$internalToken" AUTH_SECRET="$authSecret" USER_URL="https://n22dccn070-cloudride-user-061470b70e33.herokuapp.com" DRIVER_URL="https://n22dccn070-cloudride-driver-849efd94f8ce.herokuapp.com" PAYMENT_URL="https://n22dccn070-cloudride-payment-051eee373fed.herokuapp.com" RIDE_URL="https://n22dccn070-cloudride-ride-1b1aea4d76a5.herokuapp.com" -a n22dccn070-cloudride-gateway
 ```
 
 ### Bước 3.3. Gắn git remote và deploy theo thứ tự `user, driver, payment -> ride -> gateway`
@@ -168,11 +169,11 @@ curl.exe https://n22dccn070-cloudride-gateway-e42cc1a0181a.herokuapp.com/api/hea
 - **Node.js cục bộ vs Docker Compose vs PaaS (Heroku + Neon):**
   - Chạy cục bộ qua `start.js` gom 5 tiến trình trên cùng máy dùng JSON trong `data/`, thuận tiện debug.
   - **Docker Compose** cô lập 5 container non-root (`USER node`, image `node:22-alpine`, `Dockerfile` mặc định `CMD ["node", "boot.js"]`), sao chép đầy đủ `routing.js` và `services/`, gắn `restart: unless-stopped`, `healthcheck`, `condition: service_healthy`, mạng nội bộ Docker và 4 volume (`/data`). Khi ghi JSON cục bộ, `storage.js` ghi ra tệp `.tmp` trước rồi `renameSync` để tránh hỏng dữ liệu nếu container dừng đột ngột.
-  - **Heroku PaaS + Neon PostgreSQL** giúp nhà cung cấp hạ tầng lo phần buildpack, HTTPS công khai và định tuyến cổng `PORT`; mỗi microservice kết nối 1 database Neon riêng (`user_db`, `driver_db`, `payment_db`, `ride_db`) đảm bảo nguyên tắc *Database per service* (giữ mỗi service `1` dyno `web=1` để đồng bộ với khóa chống tranh chấp trong tiến trình). Khi khởi động trên Neon, `storage.js` tự đồng bộ lại 4 tài khoản demo chuẩn (`0911111111`, `0922222222`, `0922222223`, `admin`) nếu dữ liệu cũ còn bản ghi demo trước đó, đồng thời không ghi đè người dùng tự đăng ký.
+  - **Heroku PaaS + Neon PostgreSQL** giúp nhà cung cấp hạ tầng lo phần buildpack, HTTPS công khai và định tuyến cổng `PORT`; mỗi microservice kết nối 1 database Neon riêng (`user_db`, `driver_db`, `payment_db`, `ride_db`) đảm bảo nguyên tắc *Database per service* (giữ mỗi service `1` dyno `web=1` để đồng bộ với khóa chống tranh chấp trong tiến trình). Khi khởi động trên Neon, `storage.js` tự đồng bộ lại 14 tài khoản mẫu (3 khách, 10 tài xế và 1 quản trị viên) nếu dữ liệu cũ còn bản ghi demo trước đó, đồng thời không ghi đè người dùng tự đăng ký.
 - **CI/CD với GitHub Actions (`.github/workflows/ci.yml`):** Sử dụng Node.js 22 chạy tự động `node --check` trên toàn bộ mã nguồn (kể cả `routing.js`, `services/*.js`) và 7 tệp kiểm thử cùng `npm test` (`133/133`), kiểm tra `docker build` trên Pull Request và đẩy Docker image (`:latest` và `:<sha>`) lên GitHub Container Registry (`ghcr.io`) khi hợp nhất vào `main`.
 
 ### 4.2. An toàn hệ thống, phân quyền và lưu trữ
-- **Tách khóa `INTERNAL_TOKEN` và `AUTH_SECRET`, bổ sung hardening biên:** `INTERNAL_TOKEN` bảo vệ kênh nội bộ (gọi thẳng không token nhận `403`, trừ `/health`), Gateway gắn `x-via-gateway` và chỉ tin `x-request-id` chuẩn `req-...`; `AUTH_SECRET` tách riêng hoàn toàn (không fallback sang `INTERNAL_TOKEN`). Bật sẵn `rate-limit` cho `/api/auth/login`, `/api/places*`, `/api/route`; tắt `POST /api/users` qua Gateway (`403`); che GPS/biển số tài xế ở `GET /api/drivers*`; ẩn topology `/api/health` và mảng `events` với non-admin; bổ sung security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Content-Security-Policy`).
+- **Tách khóa `INTERNAL_TOKEN` và `AUTH_SECRET`, bổ sung hardening biên:** `INTERNAL_TOKEN` bảo vệ kênh nội bộ (gọi thẳng không token nhận `403`, trừ `/health`), Gateway gắn `x-via-gateway` và chỉ tin `x-request-id` chuẩn `req-...`; `AUTH_SECRET` tách riêng hoàn toàn (không fallback sang `INTERNAL_TOKEN`). Bật sẵn `rate-limit` cho `/api/auth/login`, `/api/auth/register`, `/api/quote`, `/api/places*`, `/api/route`; tắt `POST /api/users` qua Gateway (`403`); che GPS/biển số tài xế ở `GET /api/drivers*`; ẩn topology `/api/health` và mảng `events` với non-admin; bổ sung security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Content-Security-Policy`).
 - **Bắt buộc đăng nhập, RBAC 3 vai trò và chống IDOR:** Hỗ trợ 3 vai trò `customer`, `driver`, `admin`; chuẩn số điện thoại Grab VN 10 số; mật khẩu băm `scrypt` bất đồng bộ kèm muối ngẫu nhiên (`salt`); tài khoản quản trị mặc định `admin` / `admin` đọc từ biến môi trường `ADMIN_USERNAME` / `ADMIN_PASSWORD`. Giao diện khóa chặt bằng màn hình **Đăng nhập / Đăng ký** ngay từ đầu (`#appWorkspace` ẩn khi chưa đăng nhập), tab **Quản trị và Hệ thống** chỉ hiển thị khi đăng nhập `role === 'admin'`; buộc đăng nhập Khách hàng mới gọi được `POST /api/rides` (`401`/`403`) và mặc định giới hạn 1 chuyến đang mở (`SINGLE_ACTIVE_RIDE=1`, trả `409` nếu đặt chồng). Backend kiểm tra quyền sở hữu khi xem/hủy chuyến (chống IDOR trả `403`).
 - **Bảo mật và ràng buộc ở PostgreSQL:** Kết nối tới Neon bật TLS mặc định (`rejectUnauthorized: true` trong `storage.js`), khóa hàng `SELECT ... FOR UPDATE` trong `update()` chống ghi đè đồng thời, tạo sẵn 4 `UNIQUE INDEX` (`idx_cloudride_user_phone`, `idx_cloudride_user_username`, `idx_cloudride_driver_plate`, `idx_cloudride_payment_ride`) và kiểm tra `REQUIRE_POSTGRES=1` / `DYNO` để từ chối khởi động thay vì âm thầm rơi về tệp JSON tạm.
 - **Hai State Machine & Eventual Consistency:** Chuyến đi (`SEARCHING → ASSIGNED → ARRIVED → IN_PROGRESS → COMPLETED` / `CANCELLED`) và Thanh toán (`PENDING → CAPTURED | CANCELLED`, `AUTHORIZED → CAPTURED | REFUNDED`) đều kiểm soát bằng bảng chuyển trạng thái chuẩn (`409` nếu nhảy cóc), Broadcast ai nhận trước được trước, lazy timeout `45s`, cooldown đổi vị trí tài xế `5s` (`429`), và giữ nguyên tính nhất quán cuối cùng khi Payment Service gián đoạn lúc hoàn thành chuyến (`retry-payment`).

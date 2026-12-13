@@ -3,16 +3,16 @@
  * Quản lý khách hàng, đăng ký tài khoản (khách / tài xế chờ duyệt), đăng nhập và tra cứu phiên.
  */
 
+const { createRateLimit } = require('../http-utils');
+
 function createUserRoutes(ctx) {
   const {
-    crypto,
     store,
     HttpError,
     sendJson,
     requireAuth,
     callInternalService,
     hasControlChars,
-    sanitizePublicUser,
     createUserAuthToken,
     hashPassword,
     verifyPassword,
@@ -21,37 +21,20 @@ function createUserRoutes(ctx) {
 
   const VIETNAM_MOBILE_REGEX = /^0[35789]\d{8}$/;
 
-  // Rate-limit nhẹ trong bộ nhớ cho các endpoint công khai dễ bị spam (đánh cắp mật khẩu,
-  // tự tạo guest). Ngưỡng tính theo "số lần trong 60 giây" — phù hợp quy mô đồ án.
-  const RATE_LIMIT_WINDOW_MS = 60_000;
-  const LOGIN_RATE_LIMIT_MAX = Number(process.env.LOGIN_RATE_LIMIT_MAX || 20);
-  const GUEST_RATE_LIMIT_MAX = Number(process.env.GUEST_RATE_LIMIT_MAX || 5);
-
-  const loginAttempts = new Map(); // loginId -> { count, windowStart }
-  const guestCreations = new Map(); // ip -> { count, windowStart }
-
-  function hitRateLimit(buckets, key, maxPerMinute) {
-    if (!key || maxPerMinute <= 0) return false;
-    const now = Date.now();
-    const bucket = buckets.get(key);
-    if (!bucket || now - bucket.windowStart >= RATE_LIMIT_WINDOW_MS) {
-      buckets.set(key, { count: 1, windowStart: now });
-      // Dọn rác nhẹ: bỏ các bucket đã quá hạn khi map phình quá 5000 mục
-      if (buckets.size > 5000) {
-        for (const [k, v] of buckets) {
-          if (now - v.windowStart >= RATE_LIMIT_WINDOW_MS) buckets.delete(k);
-        }
-      }
-      return false;
-    }
-    bucket.count += 1;
-    return bucket.count > maxPerMinute;
-  }
+  const loginLimit = Number(process.env.LOGIN_RATE_LIMIT_MAX);
+  const loginMax = Number.isSafeInteger(loginLimit) && loginLimit > 0 ? loginLimit : 20;
+  const accountLimited = createRateLimit(loginMax, 20);
+  const loginIpLimited = createRateLimit(process.env.LOGIN_IP_RATE_LIMIT_MAX, loginMax * 5);
+  const registerLimited = createRateLimit(process.env.REGISTER_RATE_LIMIT_MAX, 10);
+  const guestLimited = createRateLimit(process.env.GUEST_RATE_LIMIT_MAX, 5);
+  const registeringPhones = new Set();
 
   function getIpOf(req) {
-    const fwd = req.headers['x-forwarded-for'];
-    const first = typeof fwd === 'string' ? fwd.split(',')[0].trim() : '';
-    return first || req.socket?.remoteAddress || '';
+    // service.js đã kiểm tra khóa nội bộ trước khi gọi các hàm ở đây.
+    if (req.headers['x-via-gateway'] === '1' && req.headers['x-cloudride-client-ip']) {
+      return req.headers['x-cloudride-client-ip'];
+    }
+    return req.socket.remoteAddress;
   }
 
   function normalizeVietnamPhone(raw) {
@@ -88,7 +71,7 @@ function createUserRoutes(ctx) {
     if (req.headers['x-via-gateway'] === '1' || req.headers.authorization) {
       throw new HttpError(403, 'Tính năng khách vãng lai đã bị tắt, vui lòng đăng ký tài khoản');
     }
-    if (hitRateLimit(guestCreations, getIpOf(req), GUEST_RATE_LIMIT_MAX)) {
+    if (guestLimited(getIpOf(req))) {
       throw new HttpError(429, 'Tạo khách vãng lai quá nhiều lần, vui lòng thử lại sau');
     }
     const rawName = typeof body === 'object' && body !== null ? body.name : undefined;
@@ -97,7 +80,6 @@ function createUserRoutes(ctx) {
       throw new HttpError(400, 'Vui lòng nhập tên hợp lệ');
     }
     const user = await store.insert({
-      id: crypto.randomUUID(),
       name,
       role: 'customer'
     });
@@ -106,23 +88,15 @@ function createUserRoutes(ctx) {
   }
 
   async function handleGetUserById(req, res, userId, viaGateway, requestId) {
+    // ID tuần tự dễ đoán. Chỉ chủ tài khoản và quản trị viên được tra cứu qua Gateway.
+    if (viaGateway) {
+      const actor = requireAuth(req);
+      if (actor.role !== 'admin' && actor.id !== userId) {
+        throw new HttpError(403, 'Bạn không có quyền xem thông tin người dùng khác');
+      }
+    }
     const user = await store.findById(userId);
     if (!user) throw new HttpError(404, 'Không tìm thấy người dùng');
-
-    if (viaGateway) {
-      if (req.headers.authorization) {
-        const actor = requireAuth(req);
-        if (actor.role !== 'admin' && actor.id !== userId) {
-          throw new HttpError(403, 'Bạn không có quyền xem thông tin người dùng khác');
-        }
-        sendJson(res, 200, publicUser(user), requestId);
-      } else {
-        // Không lộ số điện thoại nếu truy cập qua Gateway mà chưa đăng nhập
-        sendJson(res, 200, sanitizePublicUser(user), requestId);
-      }
-      return true;
-    }
-
     sendJson(res, 200, publicUser(user), requestId);
     return true;
   }
@@ -149,6 +123,21 @@ function createUserRoutes(ctx) {
       throw new HttpError(400, 'Mật khẩu phải từ 6 ký tự trở lên');
     }
 
+    // Giữ số đã chuẩn hóa trong cả lúc chờ Driver tạo hồ sơ.
+    if (registeringPhones.has(phone)) {
+      throw new HttpError(409, 'Số điện thoại này đang được đăng ký');
+    }
+    registeringPhones.add(phone);
+    try {
+      const result = await createAccount({ role, userName, phone, password }, body, requestId);
+      sendJson(res, 201, result, requestId);
+      return true;
+    } finally {
+      registeringPhones.delete(phone);
+    }
+  }
+
+  async function createAccount({ role, userName, phone, password }, body, requestId) {
     const existing = await store.findByField('phone', phone);
     if (existing) {
       throw new HttpError(409, 'Số điện thoại này đã được đăng ký');
@@ -179,7 +168,6 @@ function createUserRoutes(ctx) {
     }
 
     const newUser = {
-      id: crypto.randomUUID(),
       name: userName,
       phone,
       role,
@@ -191,8 +179,7 @@ function createUserRoutes(ctx) {
     const user = await store.insert(newUser);
     const result = { token: createUserAuthToken(user), user: publicUser(user) };
     if (driver) result.driver = driver;
-    sendJson(res, 201, result, requestId);
-    return true;
+    return result;
   }
 
   async function handleLogin(res, body, requestId, req) {
@@ -206,25 +193,18 @@ function createUserRoutes(ctx) {
     }
 
     // Rate-limit theo tài khoản bị thử + theo IP: chặn dò mật khẩu tự động
-    const key = loginId.toLowerCase();
-    if (
-      hitRateLimit(loginAttempts, 'acct:' + key, LOGIN_RATE_LIMIT_MAX) ||
-      hitRateLimit(loginAttempts, 'ip:' + getIpOf(req), LOGIN_RATE_LIMIT_MAX * 5)
-    ) {
+    const phone = normalizeVietnamPhone(loginId);
+    const isPhone = VIETNAM_MOBILE_REGEX.test(phone);
+    const key = isPhone ? phone : loginId.toLowerCase();
+    if (loginIpLimited(getIpOf(req)) || accountLimited(key)) {
       throw new HttpError(429, 'Bạn đã thử đăng nhập quá nhiều lần, vui lòng chờ một phút');
     }
 
     // Anti timing-attack: khi SĐT không tồn tại, vẫn chạy băm scrypt với salt giả để
     // thời gian phản hồi "không tồn tại" và "sai mật khẩu" như nhau.
     const DUMMY_HASH = 'cloudride-dummy-salt-0123456789abcdef:00';
-    let user = await store.findByField('phone', loginId);
+    let user = await store.findByField('phone', isPhone ? phone : loginId);
     if (!user) user = await store.findByField('username', loginId);
-    if (!user) {
-      const normalizedPhone = normalizeVietnamPhone(loginId);
-      if (VIETNAM_MOBILE_REGEX.test(normalizedPhone)) {
-        user = await store.findByField('phone', normalizedPhone);
-      }
-    }
     const passwordOk = await verifyPassword(password, user?.passwordHash || DUMMY_HASH);
     if (!user || !passwordOk) {
       throw new HttpError(401, 'Số điện thoại, tài khoản hoặc mật khẩu chưa đúng');
@@ -257,6 +237,9 @@ function createUserRoutes(ctx) {
       return await handleGetUserById(req, res, parts[1], viaGateway, requestId);
     }
     if (req.method === 'POST' && requestUrl.pathname === '/auth/register') {
+      if (registerLimited(getIpOf(req))) {
+        throw new HttpError(429, 'Bạn đã đăng ký quá nhiều lần. Vui lòng chờ một phút.');
+      }
       return await handleRegister(res, body, requestId);
     }
     if (req.method === 'POST' && requestUrl.pathname === '/auth/login') {

@@ -1,5 +1,6 @@
 const { describe, test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const { connectDrivers, prepareCityDrivers } = require('../test-utils/driver-tabs');
 const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -59,6 +60,7 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
 
   before(async () => {
     dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudride-hardening-'));
+    prepareCityDrivers(dataDir);
     proc = spawn(process.execPath, ['start.js'], {
       cwd: ROOT,
       env: {
@@ -74,6 +76,7 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
       stdio: 'ignore'
     });
     assert.ok(await waitForApiHealth(baseUrl), 'Stack hardening phải sẵn sàng');
+    await connectDrivers(baseUrl);
   });
 
   after(async () => {
@@ -81,9 +84,46 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
     if (dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
+  test('Gateway và bốn dịch vụ trả 400 cho đường dẫn sai rồi vẫn phục vụ yêu cầu kế tiếp', async () => {
+    for (const port of [3260, 3261, 3262, 3263, 3264]) {
+      const origin = 'http://localhost:' + port;
+      assert.equal((await request(origin, '//'))[0], 400);
+      assert.equal((await request(origin, '/health'))[0], 200);
+    }
+    assert.equal((await request(baseUrl, '/api/health'))[0], 200);
+  });
+
+  test('Pool PostgreSQL xử lý lỗi kết nối rỗi và chỉ ghi mã lỗi', async t => {
+    const pg = require('pg');
+    const { createStore } = require('../storage');
+    const original = { pool: pg.Pool, url: process.env.DATABASE_URL };
+    let pool;
+    // Tạo Pool thật nhưng không kết nối tới DB. Mô phỏng sự kiện pg phát khi mất kết nối.
+    pg.Pool = class extends original.pool {
+      constructor(options) {
+        super(options);
+        pool = this;
+      }
+    };
+    t.after(() => {
+      pg.Pool = original.pool;
+      if (original.url === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = original.url;
+    });
+    process.env.DATABASE_URL = 'postgres://localhost/isolated_test';
+    const store = createStore('ride');
+    const warn = t.mock.method(console, 'warn', () => {});
+    pool.emit('error', Object.assign(new Error('private details'), { code: '57P01' }));
+    assert.equal(warn.mock.callCount(), 1);
+    const output = warn.mock.calls[0].arguments.join(' ');
+    assert.match(output, /57P01/);
+    assert.doesNotMatch(output, /private details|postgres:\/\//);
+    await store.close();
+  });
+
   test('bảo mật, chống IDOR, chặn POST /api/rides khi chưa đăng nhập/sai vai trò & không lộ SĐT', async () => {
     const [, custAuth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0911111111', password: '123456' }
+      body: { phone: '0398476100', password: '123456' }
     });
     const [, cust2Reg] = await request(baseUrl, '/api/auth/register', {
       body: {
@@ -94,10 +134,10 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
       }
     });
     const [, d1Auth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0922222222', password: '123456' }
+      body: { phone: '0398476103', password: '123456' }
     });
     const [, d2Auth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0922222223', password: '123456' }
+      body: { phone: '0398476104', password: '123456' }
     });
     const [, admAuth] = await request(baseUrl, '/api/auth/login', {
       body: { username: 'admin', password: 'admin' }
@@ -152,22 +192,25 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
     assert.equal(typeof selfD1.lat, 'number');
     assert.equal(typeof selfD1.lng, 'number');
 
-    // Không có token tra cứu user đăng ký -> không được lộ phone hay passwordHash
-    const [pubUserStatus, pubUser] = await request(baseUrl, '/api/users/demo-customer');
-    assert.equal(pubUserStatus, 200);
+    // ID dễ đoán, không trả hồ sơ nếu chưa đăng nhập.
+    const [pubUserStatus, pubUser] = await request(baseUrl, '/api/users/user1');
+    assert.equal(pubUserStatus, 401);
+    assert.equal(pubUser.name, undefined);
     assert.equal(pubUser.phone, undefined);
-    assert.equal(pubUser.passwordHash, undefined);
-    assert.equal(pubUser.driverId, undefined);
+    const [adminUserStatus, adminUser] = await request(baseUrl, '/api/users/user1', { token: admAuth.token });
+    assert.equal(adminUserStatus, 200);
+    assert.equal(adminUser.id, custAuth.user.id);
+    assert.equal(adminUser.passwordHash, undefined);
 
     // 3. Không có token tra cứu lịch sử của user đã đăng ký -> 401
-    const [unauthUserRides] = await request(baseUrl, '/api/rides?userId=demo-customer');
+    const [unauthUserRides] = await request(baseUrl, '/api/rides?userId=user1');
     assert.equal(unauthUserRides, 401);
 
     // 4. Chống IDOR: Khách không xem được profile, danh sách chuyến, chi tiết/hủy chuyến người khác
-    const [idorUser] = await request(baseUrl, '/api/users/default-admin', { token: custAuth.token });
+    const [idorUser] = await request(baseUrl, '/api/users/user14', { token: custAuth.token });
     assert.equal(idorUser, 403);
 
-    const [idorList] = await request(baseUrl, '/api/rides?userId=default-admin', { token: custAuth.token });
+    const [idorList] = await request(baseUrl, '/api/rides?userId=user14', { token: custAuth.token });
     assert.equal(idorList, 403);
 
     const [idorDrvList] = await request(baseUrl, '/api/rides?driverId=d1', { token: custAuth.token });
@@ -266,10 +309,10 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
       body: { username: 'admin', password: 'admin' }
     });
     const [, d1Auth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0922222222', password: '123456' }
+      body: { phone: '0398476103', password: '123456' }
     });
     const [, custAuth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0911111111', password: '123456' }
+      body: { phone: '0398476100', password: '123456' }
     });
 
     // 1. Đăng ký tài xế mới -> Admin từ chối -> Tài xế nộp lại -> Admin duyệt
@@ -284,6 +327,19 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
       }
     });
     assert.equal(regStatus, 201);
+
+    // Kể cả tài xế đã duyệt cũng không được tra vị trí, biển số của đồng nghiệp.
+    for (const auth of [drvAuth, d1Auth]) {
+      for (const url of ['/api/drivers', '/api/drivers?onlineOnly=1']) {
+        const [status, list] = await request(baseUrl, url, { token: auth.token });
+        assert.equal(status, 200);
+        assert.ok(list.some(d => d.id === 'd2'));
+        assert.ok(list.every(d => !('lat' in d || 'lng' in d || 'plate' in d)));
+      }
+      assert.equal((await request(baseUrl, '/api/drivers?includeAll=1', { token: auth.token }))[0], 403);
+    }
+    const [, adminList] = await request(baseUrl, '/api/drivers', { token: admAuth.token });
+    assert.ok(adminList.some(d => d.id === 'd2' && d.plate && Number.isFinite(d.lat) && Number.isFinite(d.lng)));
 
     const [rejStatus, rejBody] = await request(baseUrl, `/api/drivers/${drvAuth.driver.id}/status`, {
       method: 'PATCH',
@@ -308,7 +364,7 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
     assert.equal(resubBody.plate, '59-X1 111.33');
     assert.equal(resubBody.note, undefined);
 
-    // 2. Chặn khóa tài xế đang có chuyến `IN_PROGRESS` (409)
+    // 2. Tài xế phải giữ quyền cập nhật chuyến từ lúc nhận đến khi kết thúc.
     const [rideStatus, ride] = await request(baseUrl, '/api/rides', {
       token: custAuth.token,
       body: {
@@ -322,28 +378,26 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
     assert.equal(ride.status, 'SEARCHING');
     assert.equal(ride.offeredDriver.id, 'd1');
 
-    await request(baseUrl, `/api/rides/${ride.id}/respond`, {
+    const [accepted] = await request(baseUrl, `/api/rides/${ride.id}/respond`, {
       method: 'POST',
       token: d1Auth.token,
       body: { action: 'accept' }
     });
-    await request(baseUrl, `/api/rides/${ride.id}/status`, {
-      method: 'PATCH',
-      token: d1Auth.token,
-      body: { status: 'ARRIVED' }
-    });
-    await request(baseUrl, `/api/rides/${ride.id}/status`, {
-      method: 'PATCH',
-      token: d1Auth.token,
-      body: { status: 'IN_PROGRESS' }
-    });
-
-    const [lockRunningStatus] = await request(baseUrl, '/api/drivers/d1/status', {
-      method: 'PATCH',
-      token: admAuth.token,
-      body: { approvalStatus: 'locked' }
-    });
-    assert.equal(lockRunningStatus, 409);
+    assert.equal(accepted, 200);
+    for (const status of ['ASSIGNED', 'ARRIVED', 'IN_PROGRESS']) {
+      if (status !== 'ASSIGNED') {
+        const [moved] = await request(baseUrl, `/api/rides/${ride.id}/status`, {
+          method: 'PATCH', token: d1Auth.token, body: { status }
+        });
+        assert.equal(moved, 200);
+      }
+      for (const approvalStatus of ['locked', 'rejected', 'pending']) {
+        const [changed] = await request(baseUrl, '/api/drivers/d1/status', {
+          method: 'PATCH', token: admAuth.token, body: { approvalStatus }
+        });
+        assert.equal(changed, 409, `Không cho đổi hồ sơ thành ${approvalStatus} khi đang ${status}`);
+      }
+    }
 
     // Hoàn thành chuyến xong mới dọn sạch & thử khóa tài xế có token cũ -> cấm cả hủy chuyến (403)
     await request(baseUrl, `/api/rides/${ride.id}/status`, {
@@ -395,10 +449,10 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
 
   test('vòng đời chuyến chặt chẽ: cấm tài xế đặt chuyến, cấm nhảy cóc, cấm chạy 2 chuyến & hoàn tiền demo khi hủy', async () => {
     const [, custAuth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0911111111', password: '123456' }
+      body: { phone: '0398476100', password: '123456' }
     });
     const [, d1Auth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0922222222', password: '123456' }
+      body: { phone: '0398476103', password: '123456' }
     });
 
     // 1. Tài khoản tài xế d1 không được đặt chuyến (403)
@@ -491,7 +545,7 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
     });
     assert.equal(startR1, 200);
 
-    // Đăng ký tài xế ở xa (ngoài bán kính 15 km), duyệt xong thử từ chối hộ chuyến ở Quận 1 -> bị chặn 403
+    // Đăng ký tài xế ở xa (ngoài bán kính 5 km), duyệt xong thử từ chối hộ chuyến ở Quận 1 -> bị chặn 403
     const [, farDrvAuth] = await request(baseUrl, '/api/auth/register', {
       body: {
         name: 'Tài xế Ở Xa',
@@ -511,6 +565,9 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
       method: 'PATCH',
       token: admAuth2.token,
       body: { approvalStatus: 'approved' }
+    });
+    await request(baseUrl, `/api/drivers/${farDrvAuth.driver.id}/presence`, {
+      token: farDrvAuth.token, body: { tabId: 'far-driver', active: true }
     });
     await request(baseUrl, `/api/drivers/${farDrvAuth.driver.id}/availability`, {
       method: 'PATCH',
@@ -624,15 +681,15 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
       body: { phone: 'admin', password: 'admin' }
     });
     assert.equal(pLoginStatus, 200);
-    assert.equal(pLogin.user.id, 'default-admin');
+    assert.equal(pLogin.user.id, 'user14');
 
     const [badAdminStatus] = await request(baseUrl, '/api/auth/login', {
       body: { username: 'admin', password: 'wrong' }
     });
     assert.equal(badAdminStatus, 401);
 
-    // 2. Tài khoản default-admin không token vẫn bị chặn xem lịch sử (401)
-    const [unauthAdminRides] = await request(baseUrl, '/api/rides?userId=default-admin');
+    // 2. Tài khoản user14 không token vẫn bị chặn xem lịch sử (401)
+    const [unauthAdminRides] = await request(baseUrl, '/api/rides?userId=user14');
     assert.equal(unauthAdminRides, 401);
 
     // 3. Kiểm tra HTML & portal.js: khóa cổng đăng nhập mặc định, ẩn tab Quản trị mặc định, bỏ ô nhập tên #name, không còn Vào nhanh hay & trong UI
@@ -657,8 +714,8 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
     fs.writeFileSync(
       path.join(upgradeDir, 'user.json'),
       JSON.stringify([
-        { id: 'demo-customer', name: 'Cũ', phone: '0901000001', role: 'customer', passwordHash: 'old:hash' },
-        { id: 'demo-driver-d1', name: 'Cũ', phone: '0902000001', role: 'driver', driverId: 'd1', passwordHash: 'old:hash' },
+        { id: 'user1', name: 'Cũ', phone: '0901000001', role: 'customer', passwordHash: 'old:hash' },
+        { id: 'user4', name: 'Cũ', phone: '0902000001', role: 'driver', driverId: 'd1', passwordHash: 'old:hash' },
         { id: 'custom-user-1', name: 'Khách Tự Đăng Ký', phone: '0988777666', role: 'customer', passwordHash: 'keep:hash' }
       ])
     );
@@ -680,10 +737,10 @@ describe('CloudRide Hardening & Security Adversarial Tests', () => {
         await new Promise(r => setTimeout(r, 80));
       }
       const savedUsers = JSON.parse(fs.readFileSync(path.join(upgradeDir, 'user.json'), 'utf8'));
-      assert.equal(savedUsers.find(u => u.id === 'demo-customer')?.phone, '0911111111');
-      assert.equal(savedUsers.find(u => u.id === 'demo-driver-d1')?.phone, '0922222222');
-      assert.equal(savedUsers.find(u => u.id === 'demo-driver-d2')?.phone, '0922222223');
-      assert.equal(savedUsers.find(u => u.id === 'default-admin')?.username, 'admin');
+      assert.equal(savedUsers.find(u => u.id === 'user1')?.phone, '0398476100');
+      assert.equal(savedUsers.find(u => u.id === 'user4')?.phone, '0398476103');
+      assert.equal(savedUsers.find(u => u.id === 'user5')?.phone, '0398476104');
+      assert.equal(savedUsers.find(u => u.id === 'user14')?.username, 'admin');
       assert.equal(savedUsers.find(u => u.id === 'custom-user-1')?.phone, '0988777666');
     } finally {
       await stopProcessTree(userProc);

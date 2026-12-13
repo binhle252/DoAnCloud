@@ -15,14 +15,14 @@ function setup({
   persistent = new Map(),
   mapAvailable = true,
   authenticated = true,
-  authUser = { id: 'demo-customer', name: 'Khôi', role: 'customer' },
+  authUser = { id: 'user1', name: 'Khôi', role: 'customer' },
   authToken = 'test-customer-token'
 } = {}) {
   const createElement = () => ({
     ownText: '', value: '', disabled: false, hidden: true,
     get textContent() { return this.ownText + this.children.map(child => typeof child === 'string' ? child : child.textContent).join(''); },
     set textContent(value) { this.ownText = String(value); this.children = []; },
-    attributes: {}, listeners: {}, children: [], classList: { toggle() {} },
+    attributes: {}, listeners: {}, children: [], dataset: {}, classList: { toggle() {}, add() {}, remove() {} },
     setAttribute(key, value) { this.attributes[key] = value; },
     getAttribute(key) { return this.attributes[key] ?? null; },
     addEventListener(event, handler) { this.listeners[event] = handler; },
@@ -32,15 +32,19 @@ function setup({
   });
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)]
     .map(match => [match[1], createElement()]));
+  const findChild = (node, id) => node.id === id ? node : node.children?.map(child => findChild(child, id)).find(Boolean);
+  const find = id => elements.get(id) || findChild(elements.get('tabDriver'), id);
   const get = id => {
-    assert.ok(elements.has(id), `HTML contains #${id}`);
-    return elements.get(id);
+    const element = find(id);
+    assert.ok(element, `HTML contains #${id}`);
+    return element;
   };
   get('method').value = 'cash';
   const pending = [];
   const reverseRequests = [];
   const healthRequests = [];
   const timers = new Map();
+  const intervals = new Map();
   let clock = 0;
   let nextTimer = 0;
   const locations = [];
@@ -77,6 +81,7 @@ function setup({
   let mapClick;
   const map = {
     setView(...args) { mapCalls.views.push(args); return this; },
+    invalidateSize() {},
     removeLayer(item) { mapCalls.removed.push(item); },
     fitBounds(points) { mapCalls.bounds.push(JSON.parse(JSON.stringify(points))); },
     on(event, handler) { if (event === 'click') mapClick = handler; }
@@ -89,22 +94,23 @@ function setup({
       circleMarker: () => { const marker = layer(); markers.push(marker); return marker; }, polyline: layer } : undefined,
     Intl, AbortController, URLSearchParams, Date: class extends Date { static now() { return clock; } },
     localStorage: { getItem: key => persistent.get(key) ?? null, setItem: (key, value) => persistent.set(key, value), removeItem: key => persistent.delete(key) },
-    sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+    sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
     setTimeout: (fn, delay) => {
       const id = ++nextTimer;
       timers.set(id, { fn, at: clock + delay });
       return id;
     },
     clearTimeout: id => timers.delete(id),
-    setInterval: () => 0,
-    clearInterval: () => {},
+    setInterval: fn => { const id = ++nextTimer; intervals.set(id, fn); return id; },
+    clearInterval: id => intervals.delete(id),
     navigator: { geolocation: {
       getCurrentPosition(success, error, options) { locations.push({ success, error, options }); }
     } },
     fetch: (url, options) => new Promise((resolve, reject) => {
       const signal = options.signal;
       const requests = url === '/api/health' ? healthRequests : url.startsWith('/api/places/reverse?') ? reverseRequests : pending;
-      requests.push({ url, headers: options?.headers || {}, body: options.body ? JSON.parse(options.body) : undefined, signal, reject,
+      requests.push({ url, headers: options?.headers || {}, keepalive: options.keepalive,
+        body: options.body ? JSON.parse(options.body) : undefined, signal, reject,
         reply: (data, status = 200) => resolve({ ok: status < 400, status, json: async () => data }),
         invalidJson: (status = 200) => resolve({ ok: status < 400, status, json: async () => { throw SyntaxError('Unexpected token <'); } }) });
       if (respectAbort && signal) {
@@ -115,7 +121,19 @@ function setup({
   });
   vm.runInContext(script, context);
   return {
-    get, pending, reverseRequests, healthRequests, markers, locations, mapCalls, events, mockWindow,
+    get, pending, reverseRequests, healthRequests, markers, locations, mapCalls, events, mockWindow, intervals,
+    startPortal() {
+      const tabs = ['book', 'history', 'driver', 'admin'].map(tab => {
+        const button = get(tab + 'TabBtn');
+        button.dataset.tab = tab;
+        return button;
+      });
+      context.document.getElementById = find;
+      context.document.querySelectorAll = selector => selector === '#portalTabs .tab-btn' ? tabs : [];
+      context.requestAnimationFrame = fn => fn();
+      mockWindow.location = { pathname: '/' };
+      vm.runInContext(fs.readFileSync(path.join(publicDir, 'portal.js'), 'utf8'), context);
+    },
     async advance(ms) {
       const end = clock + ms;
       while (true) {
@@ -135,16 +153,16 @@ function setup({
       get(kind + 'Search').listeners.keydown({ key, preventDefault() { prevented = true; } });
       return prevented;
     },
-    login(user = { id: 'demo-customer', name: 'Khôi', role: 'customer' }, token = 'test-customer-token') {
+    login(user = { id: 'user1', name: 'Khôi', role: 'customer' }, token = 'test-customer-token') {
       mockWindow.__cloudrideAuthUser = user;
       mockWindow.__cloudrideAuthToken = token;
-      if (token) persistent.set('cloudride_auth_token_v1', token);
+      if (token) storage.set('cloudride_auth_token_v1', token);
       mockWindow.dispatchEvent(new MockCustomEvent('cloudride:auth-changed', { detail: { user } }));
     },
     logout() {
       mockWindow.__cloudrideAuthUser = null;
       mockWindow.__cloudrideAuthToken = '';
-      persistent.delete('cloudride_auth_token_v1');
+      storage.delete('cloudride_auth_token_v1');
       mockWindow.dispatchEvent(new MockCustomEvent('cloudride:auth-changed', { detail: { user: null } }));
     },
     searchText(value, kind = 'destination') { get(kind + 'Search').value = value; get(kind + 'Search').listeners.input(); },
@@ -274,7 +292,7 @@ async function readyTrip(ui, method = 'cash') {
 
 function rideResult(method = 'cash') {
   return {
-    id: 'ride-12345678', shortCode: 'CR-RIDE12', userId: 'demo-customer', passengerName: 'Khôi',
+    id: 'ride-12345678', shortCode: 'CR-RIDE12', userId: 'user1', passengerName: 'Khôi',
     fare: 28000, distanceKm: 2.2, durationMin: 6, status: 'ASSIGNED',
     driver: { id: 'd1', name: 'Tài xế mẫu', vehicle: 'Honda', plate: '59-A1', lat: 10.78, lng: 106.69 },
     payment: { method, status: method === 'cash' ? 'PENDING' : 'AUTHORIZED' }
@@ -288,7 +306,7 @@ test('cash and demo bookings send the confirmed selection and render the same tr
     const booking = ui.get('book').onclick();
     assert.deepEqual(ui.pending[1].body, {
       pickup: { lat: 10.7769, lng: 106.7009 },
-      destination: { lat: 10.79, lng: 106.71 }, method
+      destination: { lat: 10.79, lng: 106.71 }, method, expectedFare: 28000
     });
     assert.equal(ui.pending[1].headers.authorization, 'Bearer test-customer-token');
     // Even an external change to disabled DOM controls cannot change the submitted trip.
@@ -637,7 +655,8 @@ test('both endpoints can be entered in either order and the selected coordinates
     const booking = ui.get('book').onclick();
     assert.deepEqual(ui.pending.at(-1).body, {
       pickup: { lat: pickupPlace.lat, lng: pickupPlace.lng },
-      destination: { lat: place.lat, lng: place.lng }, method: 'cash'
+      pickupAddress: pickupPlace.label, destinationAddress: place.label,
+      destination: { lat: place.lat, lng: place.lng }, method: 'cash', expectedFare: 28000
     });
     assert.equal(ui.get('pickupSearch').disabled, true);
     assert.equal(ui.get('searchPickup').disabled, true);
@@ -784,7 +803,7 @@ test('ride results show both address labels, accept late address enrichment, and
   const ui = setup();
   await readyTrip(ui);
   const booking = ui.get('book').onclick();
-  ui.pending[1].reply(rideResult());
+  ui.pending[1].reply({ ...rideResult(), status: 'COMPLETED' });
   await booking;
   const route = ui.get('rideRoute');
   ui.reverseRequests[0].reply({ results: [pickupPlace] });
@@ -803,7 +822,7 @@ test('cancelling a pending address after booking leaves a final fallback on the 
   const ui = setup({ respectAbort: false });
   await readyTrip(ui);
   const booking = ui.get('book').onclick();
-  ui.pending[1].reply(rideResult());
+  ui.pending[1].reply({ ...rideResult(), status: 'COMPLETED' });
   await booking;
   const route = ui.get('rideRoute');
   ui.point(10.82, 106.74);
@@ -1417,10 +1436,22 @@ test('new ride clears route and driver, preserves payment method, and sends no a
   assert.equal(ui.get('book').textContent, 'Xác nhận đặt xe');
 });
 
+test('Chạm bản đồ khi đang đi không được làm mất chuyến và nút theo dõi', async () => {
+  for (const status of ['SEARCHING', 'ASSIGNED', 'ARRIVED', 'IN_PROGRESS']) {
+    const ui = setup();
+    await readyTrip(ui);
+    await completeBooking(ui, { ...savedRide(), status });
+    ui.point(10.84, 106.76);
+    assert.equal(ui.get('ride').hidden, false, status);
+    assert.equal(ui.pending.length, 2);
+    assert.ok(ui.intervals.size > 0);
+  }
+});
+
 test('editing a completed selection hides its result and driver before calculating the new trip', async () => {
   const ui = setup();
   await readyTrip(ui);
-  await completeBooking(ui);
+  await completeBooking(ui, { ...savedRide(), status: 'COMPLETED' });
   const driver = ui.markers.at(-1);
   ui.point(10.84, 106.76);
   assert.equal(ui.get('ride').hidden, true);
@@ -1567,6 +1598,578 @@ test('clearing trip switches back from ride tracker to booking form', async () =
   assert.equal(ui.get('bookingForm').hidden, false);
 });
 
+test('Đăng xuất trong lúc đặt xe không hiển thị kết quả cũ cho khách tiếp theo', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const booking = ui.get('book').onclick();
+  const pending = ui.pending.at(-1);
+  ui.logout();
+  ui.login({ id: 'new-user', name: 'Khách khác', role: 'customer' }, 'new-token');
+  pending.reply(savedRide());
+  await booking;
+  assert.equal(ui.get('ride').hidden, true);
+  assert.equal(ui.get('bookingForm').hidden, false);
+});
+
+test('Đăng nhập lại khi mất mã chuyến trên máy vẫn tìm được chuyến đang đi', async () => {
+  const ui = setup({ authenticated: false });
+  ui.mockWindow.location = { pathname: '/' };
+  ui.login();
+  const lookup = ui.pending.at(-1);
+  assert.equal(lookup?.url, '/api/rides?userId=user1');
+  lookup.reply([{ ...savedRide(), id: 'old', status: 'COMPLETED' }, { ...savedRide(), status: 'IN_PROGRESS' }]);
+  await flush();
+  assert.equal(ui.get('ride').hidden, false);
+  assert.equal(ui.get('rideStatus').textContent, 'Đang trong chuyến đi');
+});
+
+test('Đổi tài khoản không mang địa chỉ và giá chuyến cũ sang khách khác', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  await completeBooking(ui, savedRide());
+  ui.logout();
+  ui.login({ id: 'another', role: 'customer', name: 'Khách khác' });
+  assert.equal(ui.get('pickupLabel').attributes.title, '');
+  assert.equal(ui.get('destinationLabel').attributes.title, '');
+  assert.equal(ui.get('book').disabled, true);
+  assert.equal(ui.get('fare').textContent, '— ₫');
+});
+
+test('Nếu mất phản hồi tạo chuyến, lần đặt lại bị trùng phải mở chuyến đang có', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const first = ui.get('book').onclick();
+  ui.pending.at(-1).reject(Error('offline'));
+  await first;
+  const retry = ui.get('book').onclick();
+  ui.pending.at(-1).reply({ error: 'Bạn đang có chuyến chưa hoàn thành' }, 409);
+  await flush();
+  assert.equal(ui.pending.at(-1).url, '/api/rides?userId=user1');
+  ui.pending.at(-1).reply([savedRide()]);
+  await retry;
+  assert.equal(ui.get('ride').hidden, false);
+  assert.equal(ui.get('book').disabled, true);
+  assert.equal(ui.pending.filter(r => r.url === '/api/rides').length, 2);
+});
+
+test('Hồ sơ tài xế tạm thiếu khi tải lại vẫn theo dõi và hủy được chuyến', async () => {
+  const ride = { ...savedRide(), driverId: 'd1', driver: null };
+  const ui = setup({ persistent: new Map([['cloudride_last_ride_id', ride.id]]) });
+  ui.pending[0].reply(ride);
+  await flush();
+  assert.equal(ui.get('ride').hidden, false);
+  assert.equal(ui.get('cancelActiveRide').hidden, false);
+  assert.equal(ui.get('rideDriverBox').hidden, true);
+  const poll = [...ui.intervals.values()][0]();
+  ui.pending.at(-1).reply(savedRide());
+  await poll;
+  assert.equal(ui.get('rideDriverBox').hidden, false);
+});
+
+test('Khi giá thay đổi khách phải tính lại và xác nhận trước khi gửi chuyến', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const book = ui.get('book').onclick();
+  ui.pending.at(-1).reply({ code: 'FARE_CHANGED', error: 'Giá đã đổi' }, 409);
+  await book;
+  assert.equal(ui.get('book').disabled, true);
+  assert.equal(ui.get('retryQuote').textContent, 'Tính lại giá');
+  assert.equal(ui.get('retryQuote').hidden, false);
+  const quote = ui.get('retryQuote').onclick();
+  ui.pending.at(-1).reply({ fare: 32000, distanceKm: 3 });
+  await quote;
+  assert.equal(ui.get('fare').textContent, '32.000 ₫');
+  assert.equal(ui.get('book').disabled, false);
+  assert.equal(ui.pending.filter(r => r.url === '/api/rides').length, 1);
+});
+
+test('Báo số tài xế gần khách, khóa nút đặt nếu tài xế cuối vừa rời trang', async () => {
+  const ui = setup();
+  ui.selectTrip();
+  ui.pending[0].reply({ fare: 28000, distanceKm: 2.2, serviceable: true, nearbyDriverCount: 1 });
+  await flush();
+  assert.match(ui.get('quoteStatus').textContent, /Có 1 tài xế gần khu vực bạn/);
+  const submit = ui.get('book').onclick();
+  ui.pending.at(-1).reply({ code: 'NO_NEARBY_DRIVER', error: 'Hiện tại không có tài xế gần khu vực bạn đặt.' }, 503);
+  await submit;
+  assert.equal(ui.get('book').disabled, true);
+  assert.equal(ui.get('retryQuote').textContent, 'Tìm lại tài xế');
+  assert.equal(ui.get('retryQuote').hidden, false);
+  assert.match(ui.get('quoteStatus').textContent, /không có tài xế/);
+});
+
+test('Số tài xế lúc tìm xe thay đổi theo phản hồi mới nhất của máy chủ', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const waiting = { ...savedRide(), status: 'SEARCHING', driver: null, driverId: null };
+  await completeBooking(ui, { ...waiting, nearbyDriverCount: 2 });
+  assert.match(ui.get('offeredDriverHint').textContent, /Có 2 tài xế/);
+  const poll = [...ui.intervals.values()].at(-1)();
+  ui.pending.at(-1).reply({ ...waiting, nearbyDriverCount: 0 });
+  await poll;
+  assert.match(ui.get('offeredDriverHint').textContent, /không có tài xế/);
+  assert.doesNotMatch(ui.get('searchingHeadline').textContent, /gửi yêu cầu/);
+});
+
+test('Ban đầu hết xe, có thể tìm lại tài xế mà không chọn lại điểm', async () => {
+  const ui = setup();
+  ui.selectTrip();
+  ui.pending[0].reply({ fare: 28000, distanceKm: 2.2, serviceable: false });
+  await flush();
+  assert.equal(ui.get('retryQuote').textContent, 'Tìm lại tài xế');
+  assert.equal(ui.get('retryQuote').hidden, false);
+  const quote = ui.get('retryQuote').onclick();
+  ui.pending.at(-1).reply({ fare: 28000, distanceKm: 2.2, serviceable: true });
+  await quote;
+  assert.equal(ui.get('book').disabled, false);
+});
+
+test('Khi tài xế nhận chuyến, bản đồ bao cả xe và giữ mức thu phóng ở lần cập nhật sau', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const ride = {
+    ...savedRide(), routeGeometry: [[10.7769, 106.7009], [10.79, 106.71]],
+    simulatedDriverPos: { lat: 10.82, lng: 106.65, remainingKm: 8, remainingMin: 18 }
+  };
+  await completeBooking(ui, { ...ride, status: 'SEARCHING', driver: null, simulatedDriverPos: null });
+  const poll = async next => {
+    const pending = [...ui.intervals.values()].at(-1)();
+    ui.pending.at(-1).reply(next);
+    await pending;
+  };
+  await poll(ride);
+  assert.ok(ui.mapCalls.bounds.at(-1).some(([lat, lng]) => lat === 10.82 && lng === 106.65));
+  const count = ui.mapCalls.bounds.length;
+  await poll({ ...ride, simulatedDriverPos: { ...ride.simulatedDriverPos, lat: 10.81 } });
+  assert.equal(ui.mapCalls.bounds.length, count);
+  await poll({ ...ride, status: 'ARRIVED', simulatedDriverPos: ride.pickup });
+  assert.deepEqual(ui.mapCalls.bounds.at(-1), ride.routeGeometry);
+});
+
+test('Khi hủy chậm, thăm dò không được bật lại nút Hủy và gửi thêm lệnh', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const ride = savedRide();
+  await completeBooking(ui, ride);
+  const button = ui.get('cancelActiveRide');
+  const polling = [...ui.intervals.values()][0]();
+  const read = ui.pending.at(-1);
+  const cancelling = button.onclick();
+  const write = ui.pending.at(-1);
+  read.reply({ ...ride, status: 'ARRIVED' });
+  await polling;
+  assert.equal(button.disabled, true);
+  button.onclick();
+  assert.equal(ui.pending.filter(r => r.url.endsWith('/status')).length, 1);
+  write.reply({ ...ride, status: 'CANCELLED', payment: { method: 'cash', status: 'CANCELLED' } });
+  await cancelling;
+  assert.equal(ui.get('rideStatus').textContent, 'Chuyến đi đã hủy');
+});
+
+test('Mất kết nối khi theo dõi chuyến phải có cảnh báo và tự hết khi nhận lại dữ liệu', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const ride = savedRide();
+  await completeBooking(ui, ride);
+  const poll = [...ui.intervals.values()][0];
+  const failing = poll();
+  ui.pending.at(-1).reply({ error: 'Ride tạm dừng' }, 503);
+  await failing;
+  assert.match(ui.get('rideUpdated').textContent, /chưa cập nhật/i);
+  assert.equal(ui.get('rideStatus').textContent, 'Đã có tài xế nhận chuyến');
+  const recovered = poll();
+  ui.pending.at(-1).reply({ ...ride, status: 'ARRIVED' });
+  await recovered;
+  assert.match(ui.get('rideUpdated').textContent, /đồng bộ lúc/i);
+  assert.equal(ui.get('rideStatus').textContent, 'Tài xế đã đến điểm đón');
+});
+
+test('Kết quả thăm dò chậm không được mở lại chuyến khách vừa hủy', async () => {
+  const ui = setup();
+  await readyTrip(ui);
+  const ride = savedRide();
+  await completeBooking(ui, ride);
+  const polling = [...ui.intervals.values()][0]();
+  const oldRead = ui.pending.at(-1);
+  const cancel = ui.get('cancelActiveRide').onclick();
+  ui.pending.at(-1).reply({ ...ride, status: 'CANCELLED', payment: { method: 'cash', status: 'CANCELLED' } });
+  await cancel;
+  oldRead.reply(ride);
+  await polling;
+  assert.equal(ui.get('rideStatus').textContent, 'Chuyến đi đã hủy');
+  assert.equal(ui.intervals.size, 0);
+});
+
+test('Chuyến kết thúc vẫn cập nhật đến khi thanh toán được đồng bộ', async () => {
+  const ui = setup();
+  await readyTrip(ui, 'demo');
+  const ride = { ...savedRide('demo'), status: 'COMPLETED', paymentSyncPending: true };
+  await completeBooking(ui, ride);
+  assert.match(ui.get('ridePaymentStatus').textContent, /chờ đồng bộ/i);
+  assert.equal(ui.intervals.size, 1);
+  const polling = [...ui.intervals.values()][0]();
+  ui.pending.at(-1).reply({ ...ride, paymentSyncPending: false, payment: { method: 'demo', status: 'CAPTURED' } });
+  await polling;
+  assert.equal(ui.get('ridePaymentStatus').textContent, 'Đã thanh toán giả lập');
+  assert.equal(ui.intervals.size, 0);
+});
+
+async function loginPortal(ui, user) {
+  const login = ui.get('authForm').onsubmit({ preventDefault() {} });
+  assert.equal(ui.pending.at(-1).url, '/api/auth/login');
+  ui.pending.at(-1).reply({ user, token: 'token-' + user.id });
+  await login;
+  if (user.role === 'driver') {
+    assert.equal(ui.pending.at(-1).url, '/api/drivers/' + user.driverId + '/presence');
+    ui.pending.at(-1).reply({ active: true });
+    await flush();
+  }
+}
+
+test('Tab tài xế gửi tín hiệu định kỳ, ngắt khi rời trang và tạo mã mới khi quay lại', async () => {
+  const ui = setup({ authenticated: false, mapAvailable: false });
+  ui.startPortal();
+  await loginPortal(ui, { id: 'tx', role: 'driver', driverId: 'd1', name: 'Minh' });
+  const signals = () => ui.pending.filter(req => req.url.endsWith('/presence'));
+  const first = signals()[0];
+  assert.equal(first.body.active, true);
+  assert.ok(first.body.tabId);
+  const beat = [...ui.intervals.values()].at(-1);
+  beat();
+  assert.deepEqual(signals()[1].body, first.body);
+  ui.mockWindow.dispatchEvent({ type: 'pagehide' });
+  assert.equal(signals()[2].keepalive, true);
+  assert.deepEqual(signals()[2].body, { ...first.body, active: false });
+  assert.ok(![...ui.intervals.values()].includes(beat));
+  ui.mockWindow.dispatchEvent({ type: 'pageshow' });
+  const reopened = signals()[3];
+  assert.equal(reopened.body.active, true);
+  assert.notEqual(reopened.body.tabId, first.body.tabId);
+  ui.get('logoutBtn').onclick();
+  assert.deepEqual(signals()[4].body, { ...reopened.body, active: false });
+  assert.equal(signals()[4].headers.authorization, 'Bearer token-tx');
+  ui.mockWindow.dispatchEvent({ type: 'pageshow' });
+  assert.equal(signals().length, 5);
+});
+
+test('Thẻ mời nhận chuyến hiện tên hai địa chỉ, không hiện cặp tọa độ', async () => {
+  const ui = setup({ authenticated: false, mapAvailable: false });
+  ui.startPortal();
+  await loginPortal(ui, { id: 'tx', role: 'driver', driverId: 'd1', name: 'Minh' });
+  ui.pending.at(-2).reply({ ...savedRide().driver, approvalStatus: 'approved', isOnline: true });
+  ui.pending.at(-1).reply([{
+    ...savedRide(), status: 'SEARCHING', driver: null, driverId: null,
+    pickupAddress: 'Dinh Độc Lập', destinationAddress: 'Chợ Bến Thành'
+  }]);
+  await flush();
+  const text = ui.get('driverOffersBox').textContent;
+  assert.match(text, /Đón: Dinh Độc Lập/);
+  assert.match(text, /Đến: Chợ Bến Thành/);
+  assert.doesNotMatch(text, /10\.7769|106\.7009/);
+});
+
+test('Ba tab Khách, Tài xế, Admin giữ đúng vai trò sau F5 và đăng xuất độc lập', async () => {
+  const persistent = new Map();
+  const tabs = [
+    { id: 'khach', role: 'customer' },
+    { id: 'taixe', role: 'driver', driverId: 'd1' },
+    { id: 'admin', role: 'admin' }
+  ].map(user => ({ user, storage: new Map() }));
+  const openTab = tab => {
+    const ui = setup({ authenticated: false, persistent, storage: tab.storage, mapAvailable: false });
+    ui.startPortal();
+    return ui;
+  };
+  for (const tab of tabs) {
+    const ui = openTab(tab);
+    await loginPortal(ui, tab.user);
+  }
+  for (const tab of tabs) {
+    const ui = openTab(tab);
+    assert.equal(ui.pending[0]?.url, '/api/auth/me');
+    assert.equal(ui.pending[0].headers.authorization, 'Bearer token-' + tab.user.id);
+    ui.pending[0].reply({ user: tab.user });
+    await flush();
+    assert.equal(ui.mockWindow.__cloudrideAuthUser.role, tab.user.role);
+    ui.get('logoutBtn').onclick();
+    assert.equal(openTab(tab).pending.length, 0);
+  }
+  assert.equal(persistent.has('cloudride_auth_token_v1'), false);
+});
+
+test('F5 khi User lỗi 503 giữ phiên để thử lại, nhưng không mở giao diện trước khi xác minh', async () => {
+  const options = { authenticated: false, persistent: new Map(), storage: new Map() };
+  const first = setup(options);
+  first.startPortal();
+  await loginPortal(first, { id: 'khach', role: 'customer' });
+  const offline = setup(options);
+  offline.startPortal();
+  offline.pending[0].reply({ error: 'User tạm dừng' }, 503);
+  await flush();
+  assert.equal(offline.get('appWorkspace').hidden, true);
+  const reload = setup(options);
+  reload.startPortal();
+  assert.equal(reload.pending[0]?.headers.authorization, 'Bearer token-khach');
+  assert.match(offline.get('authFeedback').textContent, /tải lại/i);
+  reload.pending[0].reply({ user: { id: 'khach', role: 'customer' } });
+  await flush();
+  assert.equal(reload.get('appWorkspace').hidden, false);
+});
+
+test('Hết phiên lúc theo dõi chuyến phải yêu cầu đăng nhập lại, không để trạng thái cũ đứng im', async () => {
+  const ui = setup({ authenticated: false });
+  ui.startPortal();
+  const user = { id: 'user1', name: 'Khôi', role: 'customer' };
+  await loginPortal(ui, user);
+  ui.pending.at(-1).reply([savedRide()]);
+  await flush();
+  assert.equal(ui.get('ride').hidden, false);
+  const polling = [...ui.intervals.values()].at(-1)();
+  assert.match(ui.pending.at(-1).url, /rides\/ride-/);
+  ui.pending.at(-1).reply({ error: 'Hết phiên' }, 401);
+  await polling;
+  assert.equal(ui.get('appWorkspace').hidden, true);
+  assert.match(ui.get('authFeedback').textContent, /hết hạn/);
+  assert.equal(ui.mockWindow.__cloudrideAuthToken, '');
+  await loginPortal(ui, user);
+  ui.pending.at(-1).reply([savedRide()]);
+  await flush();
+  assert.equal(ui.get('ride').hidden, false);
+});
+
+async function adminDrivers(drivers) {
+  const ui = setup({ authenticated: false, mapAvailable: false });
+  ui.startPortal();
+  await loginPortal(ui, { id: 'admin', role: 'admin', name: 'Admin' });
+  const panel = ui.get('tabAdmin');
+  const reply = async (list, rides = []) => {
+    ui.healthRequests.at(-1).reply({ services: {} });
+    ui.pending.at(-2).reply(list);
+    ui.pending.at(-1).reply(rides);
+    await flush();
+  };
+  await reply(drivers);
+  const refresh = async (list, rides) => {
+    const tick = [...ui.intervals.values()][0];
+    tick();
+    tick();
+    await reply(list, rides);
+  };
+  const links = node => node.href ? [node] : (node.children || []).flatMap(links);
+  return { ui, panel, refresh, mapLinks: () => links(panel).filter(link => link.href.includes('google.com/maps/')) };
+}
+
+test('Quản trị chỉ hiện địa chỉ từng xe, dùng lại kết quả sau khi làm mới', async () => {
+  const drivers = require('../services/demo-data').createDemoDrivers();
+  const { ui, panel, refresh, mapLinks } = await adminDrivers(drivers);
+  assert.equal(mapLinks().length, 0);
+  assert.match(panel.textContent, /Vị trí hiện tại/);
+  assert.equal(ui.reverseRequests.length, 1);
+  await refresh(drivers);
+  for (const [i, driver] of drivers.entries()) {
+    assert.equal(ui.reverseRequests.length, i + 1);
+    assert.equal(ui.reverseRequests[i].url, '/api/places/reverse?lat=' + driver.lat + '&lng=' + driver.lng);
+    const address = 'Đường số ' + (i + 1);
+    ui.reverseRequests[i].reply({ results: [{ label: 'Địa danh, ' + address, address, match: 'nearby' }] });
+    await flush();
+  }
+  await refresh(drivers);
+  assert.equal(ui.reverseRequests.length, 10);
+  assert.match(panel.textContent, /Đường số 10/);
+  assert.doesNotMatch(panel.textContent, /Đang tra địa chỉ|Gần Đường|Địa danh|PTIT|Xem bản đồ|theo đường thẳng/);
+});
+
+test('Vị trí trên hành trình chỉ thay ghim của đúng tài xế đang chạy chuyến', async () => {
+  const drivers = require('../services/demo-data').createDemoDrivers().slice(0, 1);
+  const { ui, panel, refresh } = await adminDrivers(drivers);
+  ui.reverseRequests[0].reply({ results: [{ label: 'Man Thiện' }] });
+  await flush();
+  const ride = { ...savedRide(), driverId: 'd1', status: 'IN_PROGRESS', simulatedDriverPos: { lat: 10.85, lng: 106.78 } };
+  await refresh(drivers, [ride]);
+  assert.equal(ui.reverseRequests[1].url, '/api/places/reverse?lat=10.85&lng=106.78');
+  ui.reverseRequests[1].reply({ results: [{ label: 'Lê Văn Việt' }] });
+  await flush();
+  assert.match(panel.textContent, /Vị trí mô phỏng/);
+  assert.match(panel.textContent, /Lê Văn Việt/);
+  await refresh(drivers, [{ ...ride, status: 'COMPLETED' }]);
+  assert.match(panel.textContent, /Man Thiện/);
+  assert.doesNotMatch(panel.textContent, /Lê Văn Việt/);
+});
+
+test('Quản trị cập nhật đúng xe khi đổi ghim, thiếu tọa độ hoặc dịch vụ địa chỉ tạm ngừng', async () => {
+  const first = { id: 'd1', name: 'Sơn2', lat: 10.84825, lng: 106.78695, isOnline: true };
+  const { ui, panel, refresh, mapLinks } = await adminDrivers([first]);
+  const moved = { ...first, lat: 10.777, lng: 106.6955, isOnline: false };
+  const noPoint = { id: 'd2', name: 'Bình2', lat: null, lng: 106.7 };
+  await refresh([moved, noPoint]);
+  ui.reverseRequests[0].reply({ results: [{ label: 'Địa chỉ cũ' }] });
+  await flush();
+  ui.reverseRequests[1].reply({ error: 'Chưa tra được địa chỉ' }, 503);
+  await flush();
+  assert.match(panel.textContent, /10\.77700, 106\.69550/);
+  assert.match(panel.textContent, /Chưa có vị trí/);
+  assert.doesNotMatch(panel.textContent, /Địa chỉ cũ|PTIT/);
+  assert.match(panel.textContent, /Vị trí đã lưu/);
+  assert.equal(mapLinks().length, 0);
+  await ui.advance(60001);
+  await refresh([moved, noPoint]);
+  ui.reverseRequests[2].reply({ results: [{ label: 'Bến Thành', match: 'area' }] });
+  await flush();
+  assert.match(panel.textContent, /Bến Thành/);
+  assert.doesNotMatch(panel.textContent, /Khu vực lân cận/);
+});
+
+test('Admin có thể đồng bộ giao dịch nằm ngoài 15 chuyến mới và thấy nó rời danh sách chờ', async () => {
+  const ui = setup({ authenticated: false, mapAvailable: false });
+  ui.startPortal();
+  await loginPortal(ui, { id: 'admin', role: 'admin', name: 'Admin' });
+  const recent = Array.from({ length: 16 }, (_, i) => ({
+    ...savedRide(), id: 'recent-' + i, shortCode: 'CR-NEW-' + i, status: 'COMPLETED', createdAt: new Date().toISOString(),
+    payment: { method: 'cash', status: 'CAPTURED' }
+  }));
+  const old = { ...savedRide('demo'), id: 'old-ride', shortCode: 'CR-OLD', status: 'CANCELLED',
+    driver: null, paymentSyncPending: true, createdAt: '2026-01-01T07:00:00Z' };
+  const loadAdmin = async rides => {
+    ui.healthRequests.at(-1).reply({ services: {} });
+    ui.pending.at(-2).reply([]);
+    ui.pending.at(-1).reply(rides);
+    await flush();
+  };
+  await loadAdmin([...recent, old]);
+  const panel = ui.get('tabAdmin');
+  assert.match(panel.textContent, /CR-OLD/);
+  assert.ok(panel.textContent.indexOf('CR-OLD') < panel.textContent.indexOf('CR-NEW-0'));
+  assert.match(panel.textContent, /Chờ đồng bộ thanh toán/);
+  const findSync = node => node.textContent === 'Đồng bộ thanh toán treo' ? node : node.children?.map(findSync).find(Boolean);
+  const retry = findSync(panel).onclick();
+  assert.equal(ui.pending.at(-1).url, '/api/rides/old-ride/retry-payment');
+  const synced = { ...old, paymentSyncPending: false, payment: { method: 'demo', status: 'REFUNDED' } };
+  ui.pending.at(-1).reply(synced);
+  await flush();
+  await loadAdmin([...recent, synced]);
+  await retry;
+  assert.doesNotMatch(panel.textContent, /Đồng bộ thanh toán treo|old-ride/);
+  assert.match(panel.textContent, /Đã đồng bộ thanh toán chuyến #CR-OLD/);
+  assert.match(panel.textContent, /CR-NEW-0/);
+});
+
+test('Admin vẫn thấy trạng thái dịch vụ và nhật ký khi Driver ngừng', async () => {
+  const ui = setup({ authenticated: false, mapAvailable: false });
+  ui.startPortal();
+  await loginPortal(ui, { id: 'admin', role: 'admin', name: 'Admin' });
+  ui.healthRequests[0].reply({ services: { user: 'ok', driver: 'down', ride: 'ok', payment: 'ok' } }, 503);
+  ui.pending.find(r => r.url === '/api/drivers?includeAll=1').reply({ error: 'Driver lỗi' }, 503);
+  ui.pending.find(r => r.url === '/api/admin/rides').reply([]);
+  await flush();
+  const admin = ui.get('tabAdmin').textContent;
+  assert.match(admin, /Driver Service.*down/);
+  assert.match(admin, /Nhật ký/);
+  assert.match(admin, /tài xế/i);
+});
+
+test('Phản hồi lịch sử trễ của khách cũ không được ghi đè hoặc đăng xuất tài khoản mới', async () => {
+  for (const status of [200, 401]) {
+    const ui = setup({ authenticated: false, mapAvailable: false });
+    ui.startPortal();
+    await loginPortal(ui, { id: 'a', role: 'customer', name: 'Khách A' });
+    ui.pending.at(-1).reply([]);
+    await flush();
+    ui.get('historyTabBtn').onclick();
+    const previous = ui.pending.at(-1);
+    ui.get('logoutBtn').onclick();
+    await loginPortal(ui, { id: 'b', role: 'customer', name: 'Khách B' });
+    ui.pending.at(-1).reply([]);
+    await flush();
+    ui.get('historyTabBtn').onclick();
+    ui.pending.at(-1).reply([]);
+    await flush();
+    previous.reply(status === 200 ? [savedRide()] : {}, status);
+    await flush();
+    assert.equal(ui.mockWindow.__cloudrideAuthUser?.id, 'b');
+    assert.match(ui.get('tabHistory').textContent, /Khách B/);
+    assert.doesNotMatch(ui.get('tabHistory').textContent, /Khách A/);
+  }
+});
+
+test('Lời mời chưa nhận chỉ xuất hiện ở tab Tài xế, không tính vào lịch sử', async () => {
+  const ui = setup({ authenticated: false, mapAvailable: false });
+  ui.startPortal();
+  await loginPortal(ui, { id: 'tx', role: 'driver', driverId: 'd1', name: 'Minh' });
+  ui.get('historyTabBtn').onclick();
+  ui.pending.at(-1).reply([{ ...savedRide(), status: 'SEARCHING', driver: null, driverId: null }]);
+  await flush();
+  assert.match(ui.get('tabHistory').textContent, /Chưa có chuyến/);
+});
+
+test('Tài xế được duyệt khi đang mở tab có thể chọn vị trí ngay, bị khóa thì dừng', async () => {
+  const ui = setup({ authenticated: false });
+  ui.startPortal();
+  await loginPortal(ui, { id: 'tx', role: 'driver', driverId: 'd1', name: 'Minh' });
+  const replyDriver = async approvalStatus => {
+    ui.pending.at(-2).reply({ ...savedRide().driver, approvalStatus, isOnline: false });
+    ui.pending.at(-1).reply([]);
+    await flush();
+  };
+  await replyDriver('pending');
+  const refresh = [...ui.intervals.values()][0];
+  refresh();
+  await replyDriver('approved');
+  ui.point(10.79, 106.71);
+  assert.equal(ui.pending.at(-1).url, '/api/drivers/d1/location');
+  ui.pending.at(-1).reply({});
+  await flush();
+  await replyDriver('locked');
+  const count = ui.pending.length;
+  ui.point(10.79, 106.71);
+  assert.equal(ui.pending.length, count);
+});
+
+test('Bản đồ, vị trí mẫu và GPS ngừng đổi vị trí khi tài xế đang chạy, mở lại sau chuyến', async () => {
+  const ui = setup({ authenticated: false });
+  ui.startPortal();
+  await loginPortal(ui, { id: 'tx', role: 'driver', driverId: 'd1', name: 'Minh' });
+  const reply = async rides => {
+    ui.pending.at(-2).reply({ ...savedRide().driver, approvalStatus: 'approved', isOnline: true });
+    ui.pending.at(-1).reply(rides);
+    await flush();
+  };
+  await reply([]);
+  const refresh = [...ui.intervals.values()][0];
+  ui.get('driverLocateBtn').onclick();
+  const gps = ui.locations.at(-1);
+  const assigned = { ...savedRide(), driverId: 'd1' };
+  refresh();
+  await reply([assigned]);
+  const count = ui.pending.length;
+  ui.point(21.0285, 105.8542);
+  gps.success({ coords: { latitude: 21.0285, longitude: 105.8542 } });
+  await flush();
+  assert.equal(ui.pending.length, count);
+  assert.equal(ui.get('driverLocateBtn').disabled, true);
+  assert.equal(ui.get('driverPresetRow').children.every(btn => btn.disabled), true);
+  assert.equal(ui.get('driverAvailabilityBtn').disabled, true);
+  refresh();
+  await reply([{ ...assigned, status: 'COMPLETED' }]);
+  assert.equal(ui.get('driverLocateBtn').disabled, false);
+  assert.equal(ui.get('driverAvailabilityBtn').disabled, false);
+  ui.point();
+  assert.equal(ui.pending.at(-1).url, '/api/drivers/d1/location');
+});
+
+test('Khi đăng nhập lại, ưu tiên chuyến đang chạy trên máy khác hơn mã chuyến cũ', async () => {
+  for (const code of [200, 404]) {
+    const ui = setup({ authenticated: false, persistent: new Map([['cloudride_last_ride_id', 'old']]) });
+    ui.mockWindow.location = { pathname: '/' };
+    ui.login();
+    ui.pending.at(-1).reply({ ...savedRide(), id: 'old', status: 'COMPLETED' }, code);
+    await flush();
+    assert.equal(ui.pending.at(-1).url, '/api/rides?userId=user1');
+    ui.pending.at(-1).reply([savedRide()]);
+    await flush();
+    assert.equal(ui.get('rideStatus').textContent, 'Đã có tài xế nhận chuyến');
+  }
+});
+
 test('customer cannot cancel IN_PROGRESS ride from tracker', async () => {
   const ui = setup();
   await readyTrip(ui);
@@ -1623,6 +2226,7 @@ test('unserviceable quote disables booking and formats distance in vi-VN locale'
   ui.pending[0].reply({
     fare: 450000,
     distanceKm: 62.45,
+    maxDistanceKm: 50,
     durationMin: 80,
     serviceable: false,
     unserviceableReason: 'Quãng đường vượt quá giới hạn 50 km. Vui lòng chọn tuyến ngắn hơn.'
@@ -1630,6 +2234,7 @@ test('unserviceable quote disables booking and formats distance in vi-VN locale'
   await flush();
   assert.equal(ui.get('distance').textContent, '62,45 km');
   assert.equal(ui.get('fare').textContent, '450.000 ₫');
+  assert.equal(ui.get('retryQuote').hidden, true);
   assert.equal(ui.get('book').disabled, true);
   assert.match(ui.get('quoteStatus').textContent, /50 km/);
 });
@@ -1647,7 +2252,7 @@ test('guest can pick points & quote, clicking book prompts login while keeping p
   assert.equal(ui.get('pickupLabel').attributes.title, '10.77690, 106.70090');
   assert.equal(ui.get('destinationLabel').attributes.title, '10.79000, 106.71000');
 
-  ui.login({ id: 'demo-customer', name: 'Nguyễn Văn Khách', role: 'customer' }, 'cust-jwt-123');
+  ui.login({ id: 'user1', name: 'Nguyễn Văn Khách', role: 'customer' }, 'cust-jwt-123');
   assert.equal(ui.get('message').hidden, true);
   assert.equal(ui.get('fare').textContent, '28.000 ₫');
 
@@ -1658,7 +2263,7 @@ test('guest can pick points & quote, clicking book prompts login while keeping p
   assert.deepEqual(req.body, {
     pickup: { lat: 10.7769, lng: 106.7009 },
     destination: { lat: 10.79, lng: 106.71 },
-    method: 'demo'
+    method: 'demo', expectedFare: 28000
   });
   req.reply({ ...savedRide('demo'), passengerName: 'Nguyễn Văn Khách' });
   await booking;
@@ -1670,7 +2275,7 @@ test('non-customer role cannot post ride, cancel/reload use Bearer token without
   const persistent = new Map();
   const driverUi = setup({
     authenticated: true,
-    authUser: { id: 'demo-driver-d1', name: 'Nguyễn Minh', role: 'driver' },
+    authUser: { id: 'user4', name: 'Nguyễn Minh', role: 'driver' },
     authToken: 'drv-token'
   });
   await readyTrip(driverUi, 'cash');

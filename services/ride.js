@@ -6,7 +6,6 @@
 
 function createRideRoutes(ctx) {
   const {
-    crypto,
     store,
     HttpError,
     sendJson,
@@ -35,6 +34,21 @@ function createRideRoutes(ctx) {
     }
   } = ctx;
 
+  // Hai yêu cầu có thể liên quan đến cùng một người nhưng có mã chuyến khác nhau.
+  // Mỗi khóa chỉ có hiệu lực trong tiến trình Ride đang xử lý yêu cầu.
+  const singleActiveRide = process.env.SINGLE_ACTIVE_RIDE !== '0';
+  const bookingCustomers = new Set();
+  const assigningDrivers = new Set();
+  const preparingOffers = new Set();
+  const noDriversMessage = `Hiện tại không có tài xế gần khu vực bạn đặt (bán kính ${MAX_DRIVER_MATCH_RADIUS_KM} km).`;
+
+  function cleanAddress(value) {
+    if (typeof value !== 'string') return '';
+    const label = value.trim().replace(/\s+/g, ' ');
+    if (['Đang xác định địa chỉ…', 'Vị trí đã chọn trên bản đồ'].includes(label)) return '';
+    return label.slice(0, 200);
+  }
+
   function getBusyDriverIds(rides, excludeRideId = null) {
     return new Set(
       rides
@@ -47,10 +61,33 @@ function createRideRoutes(ctx) {
     return calculateDistanceKm(driver, pickup) <= MAX_DRIVER_MATCH_RADIUS_KM;
   }
 
-  // Tài xế được mời từ đầu hoặc vừa đi vào bán kính đón đều có thể phản hồi.
-  function isInvitedOrNearPickup(ride, driverId, driver) {
-    const wasInvited = Array.isArray(ride.candidateDriverIds) && ride.candidateDriverIds.includes(driverId);
-    return wasInvited || isNearPickup(driver, ride.pickup);
+  function offerExpired(ride) {
+    return Date.parse(ride.offerExpiresAt) <= Date.now();
+  }
+
+  // Có thể mời cùng tài xế cho nhiều chuyến gần nhau, nhưng chế độ demo
+  // không được chuyển xe sang vùng khác trong lúc khách đang chờ.
+  function matchDrivers(drivers, rides, pickup) {
+    const busy = getBusyDriverIds(rides);
+    const reserved = new Set();
+    for (const offer of preparingOffers) {
+      for (const id of offer.driverIds) {
+        reserved.add(id);
+        if (offer.moving) busy.add(id);
+      }
+    }
+    const idle = drivers.filter(d => !busy.has(d.id) && !assigningDrivers.has(d.id));
+    const nearby = idle.filter(d => isNearPickup(d, pickup));
+    if (nearby.length || !DEMO_SPAWN) return { nearby, spawnIds: [] };
+
+    const open = rides.filter(r => r.status === 'SEARCHING' && !offerExpired(r));
+    const spawnIds = idle
+      .filter(d => !reserved.has(d.id) && !open.some(r =>
+        !r.rejectedDriverIds?.includes(d.id) && isNearPickup(d, r.pickup)
+      ))
+      .slice(0, 2)
+      .map(d => d.id);
+    return { nearby, spawnIds };
   }
 
   // Event Log là dữ liệu quan trắc nội bộ (liệt kê từng lần gọi liên dịch vụ, x-request-id):
@@ -105,22 +142,94 @@ function createRideRoutes(ctx) {
     }
   }
 
+  async function getDriverForOffer(ride, driverId, requestId, events, action) {
+    const driver = await callInternalService(
+      'driver',
+      '/drivers/' + encodeURIComponent(driverId) + '?forOffer=1',
+      'GET',
+      undefined,
+      undefined,
+      requestId,
+      events,
+      action === 'auto' ? 'CHECK_DRIVER_AUTO_ACCEPT' : 'VERIFY_DRIVER_RESPOND'
+    );
+    if (driver.approvalStatus !== 'approved') {
+      throw new HttpError(403, 'Tài khoản tài xế chưa được duyệt hoặc đang bị khóa');
+    }
+    if (!driver.isOnline) {
+      throw new HttpError(409, 'Tài xế đang ngoại tuyến (Offline), không thể nhận chuyến');
+    }
+    // Lời mời cũ không còn hiệu lực nếu tài xế đã rời vùng đón.
+    if (!isNearPickup(driver, ride.pickup)) {
+      throw new HttpError(403, 'Điểm đón nằm ngoài phạm vi nhận chuyến của bạn');
+    }
+    const cooldownUntilMs = Date.parse(driver.locationCooldownUntil || '');
+    if (action !== 'reject' && Date.now() < cooldownUntilMs) {
+      const waitSec = Math.max(1, Math.ceil((cooldownUntilMs - Date.now()) / 1000));
+      throw new HttpError(429, `Vừa đổi vị trí. Vui lòng chờ ${waitSec} giây để đồng bộ tọa độ trước khi nhận chuyến`);
+    }
+    return driver;
+  }
+
+  // Giữ khóa trước cả lúc hỏi Driver để không xen ngang việc tắt trực tuyến hoặc khóa hồ sơ.
+  async function tryAssignDriver(ride, driverId, requestId, autoAccept = false) {
+    if (assigningDrivers.has(driverId)) return null;
+    assigningDrivers.add(driverId);
+    try {
+      const events = [...(ride.events || [])];
+      const driver = autoAccept
+        ? await getDriverForOffer(ride, driverId, requestId, events, 'auto').catch(() => null)
+        : await getDriverForOffer(ride, driverId, requestId, events, 'accept');
+      if (!driver) return null;
+      const driverRides = await store.filterByField('driverId', driverId);
+      if (driverRides.some(other => other.id !== ride.id && DRIVER_BUSY_STATUSES.has(other.status))) {
+        return null;
+      }
+
+      const approachStarted = Date.now();
+      const approachRoute = await routeService.getRoute(driver, ride.pickup);
+      events.push(
+        createEventRecord({
+          requestId,
+          source: autoAccept ? 'ride' : 'driver',
+          target: 'ride',
+          action: autoAccept ? 'AUTO_ACCEPTED_DEMO' : 'DRIVER_ACCEPTED',
+          status: 200,
+          durationMs: Date.now() - approachStarted,
+          detail: autoAccept
+            ? `Tự động gán tài xế ${driver.name} (DEMO_AUTO_ACCEPT=1)`
+            : `${driver.name} chấp nhận chuyến đi (cách ${approachRoute.distanceKm} km, ~${approachRoute.durationMin} phút)`
+        })
+      );
+
+      const updated = await store.update(ride.id, current => ({
+        ...current,
+        status: 'ASSIGNED',
+        driverId: driver.id,
+        offeredDriverId: null,
+        assignedAt: new Date().toISOString(),
+        approachRoute,
+        events
+      }));
+      return { ride: updated, driver };
+    } finally {
+      assigningDrivers.delete(driverId);
+    }
+  }
+
   // Kiểm tra lazy timeout (mặc định 45 giây) và chế độ DEMO_AUTO_ACCEPT=1
   async function reconcileRideIfNeeded(ride, reqId) {
     if (!ride || ride.status !== 'SEARCHING') return ride;
 
     const now = Date.now();
     const createdMs = Date.parse(ride.createdAt || '');
-    const expiresMs = Date.parse(ride.offerExpiresAt || '');
 
     const shouldAutoAccept =
       DEMO_AUTO_ACCEPT &&
       ride.offeredDriverId &&
       Number.isFinite(createdMs) &&
       now - createdMs >= DEMO_AUTO_ACCEPT_DELAY_MS;
-    const isExpired = Number.isFinite(expiresMs) && now > expiresMs;
-
-    if (!shouldAutoAccept && !isExpired) return ride;
+    if (!shouldAutoAccept && !offerExpired(ride)) return ride;
     if (inFlightRideUpdates.has(ride.id)) return ride;
 
     inFlightRideUpdates.add(ride.id);
@@ -128,48 +237,12 @@ function createRideRoutes(ctx) {
       const fresh = await store.findById(ride.id);
       if (!fresh || fresh.status !== 'SEARCHING') return fresh;
 
-      if (shouldAutoAccept && fresh.offeredDriverId) {
-        const events = [...(fresh.events || [])];
-        const driver = await callInternalService(
-          'driver',
-          '/drivers/' + encodeURIComponent(fresh.offeredDriverId),
-          'GET',
-          undefined,
-          undefined,
-          reqId,
-          events,
-          'CHECK_DRIVER_AUTO_ACCEPT'
-        ).catch(() => null);
-
-        if (driver && driver.approvalStatus === 'approved' && driver.isOnline) {
-          const approachRoute = await routeService.getRoute(driver, fresh.pickup);
-          events.push(
-            createEventRecord({
-              requestId: reqId,
-              source: 'ride',
-              target: 'ride',
-              action: 'AUTO_ACCEPTED_DEMO',
-              status: 200,
-              durationMs: 0,
-              detail: `Tự động gán tài xế ${driver.name} (DEMO_AUTO_ACCEPT=1)`
-            })
-          );
-          return await store.update(fresh.id, current => ({
-            ...current,
-            status: 'ASSIGNED',
-            driverId: driver.id,
-            offeredDriverId: null,
-            assignedAt: new Date().toISOString(),
-            approachRoute,
-            events
-          }));
-        }
+      if (shouldAutoAccept && fresh.offeredDriverId && !offerExpired(fresh)) {
+        const assigned = await tryAssignDriver(fresh, fresh.offeredDriverId, reqId, true);
+        if (assigned) return assigned.ride;
       }
 
-      const freshExpiresMs = Date.parse(fresh.offerExpiresAt || '');
-      if (!Number.isFinite(freshExpiresMs) || Date.now() <= freshExpiresMs) {
-        return fresh;
-      }
+      if (!offerExpired(fresh)) return fresh;
 
       const events = [...(fresh.events || [])];
       const rejected = [...new Set([...(fresh.rejectedDriverIds || [])])];
@@ -217,7 +290,7 @@ function createRideRoutes(ctx) {
       reqId,
       events,
       'FIND_NEXT_ONLINE_DRIVER'
-    ).catch(() => []);
+    );
 
     const busyIds = getBusyDriverIds(await store.list(), ride.id);
     const excludeDriverId = ride.passengerDriverId || null;
@@ -227,7 +300,7 @@ function createRideRoutes(ctx) {
           !rejected.includes(driver.id) &&
           !busyIds.has(driver.id) &&
           (!excludeDriverId || driver.id !== excludeDriverId) &&
-          isInvitedOrNearPickup(ride, driver.id, driver)
+          isNearPickup(driver, ride.pickup)
       )
       .sort((a, b) => calculateDistanceKm(a, ride.pickup) - calculateDistanceKm(b, ride.pickup));
 
@@ -308,10 +381,9 @@ function createRideRoutes(ctx) {
       };
     }
 
-    const busyIds = getBusyDriverIds(await store.list());
-    const idleDrivers = onlineDrivers.filter(driver => !busyIds.has(driver.id));
-    const nearbyDriverCount = idleDrivers.filter(driver => isNearPickup(driver, pickup)).length;
-    const demoSpawnWillTrigger = nearbyDriverCount === 0 && idleDrivers.length > 0 && DEMO_SPAWN;
+    const { nearby, spawnIds } = matchDrivers(onlineDrivers, await store.list(), pickup);
+    const nearbyDriverCount = nearby.length;
+    const demoSpawnWillTrigger = spawnIds.length > 0;
 
     if (nearbyDriverCount > 0 || demoSpawnWillTrigger) {
       return { serviceable: true, unserviceableReason: null, nearbyDriverCount, demoSpawnWillTrigger };
@@ -319,9 +391,7 @@ function createRideRoutes(ctx) {
 
     return {
       serviceable: false,
-      unserviceableReason: idleDrivers.length === 0
-        ? 'Hiện chưa có tài xế trực tuyến sẵn sàng.'
-        : `Chưa có tài xế quanh khu vực này (bán kính ${MAX_DRIVER_MATCH_RADIUS_KM} km).`,
+      unserviceableReason: noDriversMessage,
       nearbyDriverCount: 0,
       demoSpawnWillTrigger: false
     };
@@ -374,6 +444,22 @@ function createRideRoutes(ctx) {
       throw new HttpError(400, 'Điểm đón và điểm đến không được trùng nhau');
     }
 
+    if (singleActiveRide && bookingCustomers.has(actor.id)) {
+      throw new HttpError(409, 'Yêu cầu đặt xe của bạn đang được xử lý');
+    }
+
+    // Giữ khóa đến khi lưu chuyến để yêu cầu trùng không tạo thêm giao dịch.
+    if (singleActiveRide) bookingCustomers.add(actor.id);
+    const offer = { driverIds: [], moving: false };
+    try {
+      return await createRide(actor, res, body, requestId, offer);
+    } finally {
+      preparingOffers.delete(offer);
+      bookingCustomers.delete(actor.id);
+    }
+  }
+
+  async function createRide(actor, res, body, requestId, offer) {
     // Luôn lấy chủ chuyến từ token, không tin userId do trình duyệt gửi lên
     const userId = actor.id;
 
@@ -387,6 +473,16 @@ function createRideRoutes(ctx) {
       );
     }
 
+    // OSRM có thể phục hồi sau khi khách đã xem giá ước tính. Chưa tạo giao dịch
+    // nếu giá tính lại khác với số tiền khách vừa xác nhận trên giao diện.
+    if (body.expectedFare !== undefined && body.expectedFare !== quote.fare) {
+      sendJson(res, 409, {
+        code: 'FARE_CHANGED',
+        error: 'Giá chuyến đi đã thay đổi. Vui lòng tính lại giá trước khi xác nhận.'
+      }, requestId);
+      return true;
+    }
+
     const user = await callInternalService(
       'user',
       '/users/' + encodeURIComponent(userId),
@@ -398,13 +494,16 @@ function createRideRoutes(ctx) {
       'VERIFY_USER'
     );
 
-    const existingRides = await store.list();
-    // Mặc định mỗi khách hàng chỉ được 1 chuyến đang mở (tắt bằng SINGLE_ACTIVE_RIDE=0)
-    if (
-      process.env.SINGLE_ACTIVE_RIDE !== '0' &&
-      existingRides.some(r => r.userId === userId && ACTIVE_RIDE_STATUSES.has(r.status))
-    ) {
-      throw new HttpError(409, 'Bạn đang có chuyến chưa hoàn thành');
+    // Khách có thể đã đóng tab nên chưa có lần thăm dò nào xử lý chuyến hết hạn.
+    if (singleActiveRide) {
+      for (const previous of await store.filterByField('userId', userId)) {
+        if (!ACTIVE_RIDE_STATUSES.has(previous.status)) continue;
+        if (previous.status === 'SEARCHING' && offerExpired(previous)) {
+          const reconciled = await reconcileRideIfNeeded(previous, requestId);
+          if (reconciled?.status === 'CANCELLED') continue;
+        }
+        throw new HttpError(409, 'Bạn đang có chuyến chưa hoàn thành');
+      }
     }
 
     const drivers = await callInternalService(
@@ -417,38 +516,38 @@ function createRideRoutes(ctx) {
       events,
       'FIND_ONLINE_DRIVERS'
     );
-    if (!Array.isArray(drivers) || !drivers.length) {
-      throw new HttpError(503, 'Hiện không có tài xế trực tuyến sẵn sàng');
-    }
+    if (!Array.isArray(drivers)) throw new HttpError(503, 'Chưa kiểm tra được danh sách tài xế');
 
     const candidateWithoutSelf = user.driverId ? drivers.filter(d => d.id !== user.driverId) : drivers;
-    if (!candidateWithoutSelf.length) {
+    if (drivers.length && !candidateWithoutSelf.length) {
       throw new HttpError(400, 'Tài xế không thể tự nhận chuyến do chính mình đặt');
     }
 
-    const busyIds = getBusyDriverIds(existingRides);
-    const idleDrivers = candidateWithoutSelf.filter(d => !busyIds.has(d.id));
-    if (!idleDrivers.length) {
-      throw new HttpError(503, 'Tất cả tài xế trực tuyến hiện đều đang bận');
-    }
+    const { nearby, spawnIds } = matchDrivers(candidateWithoutSelf, await store.list(), body.pickup);
 
-    let nearbyDrivers = idleDrivers.filter(driver => isNearPickup(driver, body.pickup));
+    // Chuyến chưa được lưu trong lúc Driver và Payment đang xử lý.
+    preparingOffers.add(offer);
+    let nearbyDrivers = nearby;
     if (!nearbyDrivers.length) {
-      if (DEMO_SPAWN) {
+      if (spawnIds.length) {
+        offer.moving = true;
+        offer.driverIds = spawnIds;
         const spawned = await callInternalService(
           'driver',
           '/drivers/demo-spawn',
           'POST',
-          { pickup: body.pickup, driverIds: idleDrivers.slice(0, 2).map(d => d.id) },
+          { pickup: body.pickup, driverIds: spawnIds },
           undefined,
           requestId,
           events,
           'DEMO_SPAWN_DRIVERS'
         );
-        nearbyDrivers = Array.isArray(spawned) ? spawned : [];
+        offer.moving = false;
+        nearbyDrivers = Array.isArray(spawned) ? spawned.filter(d => isNearPickup(d, body.pickup)) : [];
       }
       if (!nearbyDrivers.length) {
-        throw new HttpError(503, `Chưa có tài xế quanh khu vực này (bán kính ${MAX_DRIVER_MATCH_RADIUS_KM} km)`);
+        sendJson(res, 503, { code: 'NO_NEARBY_DRIVER', error: noDriversMessage }, requestId);
+        return true;
       }
     }
 
@@ -456,6 +555,7 @@ function createRideRoutes(ctx) {
       (a, b) => calculateDistanceKm(a, body.pickup) - calculateDistanceKm(b, body.pickup)
     );
     const offeredDriver = sortedCandidates[0];
+    offer.driverIds = sortedCandidates.map(d => d.id);
 
     events.push(
       createEventRecord({
@@ -471,20 +571,23 @@ function createRideRoutes(ctx) {
       })
     );
 
-    const rideId = crypto.randomUUID();
+    // Payment cần rideId trước khi Ride ghi chuyến thành công.
+    const rideId = await store.nextId();
     const nowMs = Date.now();
     const passengerName = (typeof user.name === 'string' && user.name.trim()) || actor.name || 'Khách hàng';
     const ride = {
       id: rideId,
-      shortCode: 'CR-' + rideId.slice(0, 6).toUpperCase(),
+      shortCode: 'CR-' + rideId.slice(4),
       userId,
       passengerName,
       passengerDriverId: user.driverId || null,
       pickup: body.pickup,
       destination: body.destination,
+      pickupAddress: cleanAddress(body.pickupAddress),
+      destinationAddress: cleanAddress(body.destinationAddress),
       driverId: null,
       offeredDriverId: offeredDriver.id,
-      candidateDriverIds: sortedCandidates.map(d => d.id),
+      candidateDriverIds: offer.driverIds,
       rejectedDriverIds: [],
       offerExpiresAt: new Date(nowMs + OFFER_TIMEOUT_MS).toISOString(),
       distanceKm: quote.distanceKm,
@@ -522,7 +625,10 @@ function createRideRoutes(ctx) {
     );
 
     await store.insert(ride);
-    sendJson(res, 200, buildRideResponse(ride, null, offeredDriver), requestId);
+    sendJson(res, 200, {
+      ...buildRideResponse(ride, null, offeredDriver),
+      nearbyDriverCount: sortedCandidates.length
+    }, requestId);
     return true;
   }
 
@@ -544,8 +650,7 @@ function createRideRoutes(ctx) {
         throw new HttpError(409, 'Chuyến đi này đã có tài xế khác nhận trước hoặc không còn mở');
       }
 
-      const expiresMs = Date.parse(ride.offerExpiresAt || '');
-      if (Number.isFinite(expiresMs) && Date.now() > expiresMs) {
+      if (offerExpired(ride)) {
         inFlightRideUpdates.delete(rideId);
         await reconcileRideIfNeeded(ride, requestId);
         throw new HttpError(409, 'Lời mời nhận chuyến đã hết thời gian chờ');
@@ -563,29 +668,8 @@ function createRideRoutes(ctx) {
         throw new HttpError(409, 'Bạn đã từ chối chuyến đi này');
       }
 
-      const events = [...(ride.events || [])];
-      const driverProfile = await callInternalService(
-        'driver',
-        '/drivers/' + encodeURIComponent(targetDriverId),
-        'GET',
-        undefined,
-        undefined,
-        requestId,
-        events,
-        'VERIFY_DRIVER_RESPOND'
-      );
-      if (driverProfile.approvalStatus !== 'approved') {
-        throw new HttpError(403, 'Tài khoản tài xế chưa được duyệt hoặc đang bị khóa');
-      }
-      if (!driverProfile.isOnline) {
-        throw new HttpError(409, 'Tài xế đang ngoại tuyến (Offline), không thể nhận chuyến');
-      }
-
-      const invitedOrNearby = isInvitedOrNearPickup(ride, targetDriverId, driverProfile);
       if (action === 'reject') {
-        if (!invitedOrNearby) {
-          throw new HttpError(403, 'Bạn không thuộc phạm vi nhận chuyến này nên không thể từ chối');
-        }
+        await getDriverForOffer(ride, targetDriverId, requestId, undefined, 'reject');
         const nextRide = await offerNextDriverOrCancel(ride, targetDriverId, requestId);
         const nextDriver = nextRide.offeredDriverId
           ? await callInternalService('driver', '/drivers/' + encodeURIComponent(nextRide.offeredDriverId), 'GET', undefined, undefined, requestId)
@@ -595,49 +679,11 @@ function createRideRoutes(ctx) {
         return true;
       }
 
-      // Kiểm tra delay 5 giây sau khi đổi vị trí, kiểm tra bán kính và chống nhận 2 chuyến
-      const cooldownUntilMs = Date.parse(driverProfile.locationCooldownUntil || '');
-      if (Number.isFinite(cooldownUntilMs) && Date.now() < cooldownUntilMs) {
-        const waitSec = Math.max(1, Math.ceil((cooldownUntilMs - Date.now()) / 1000));
-        throw new HttpError(
-          429,
-          `Vừa đổi vị trí. Vui lòng chờ ${waitSec} giây để đồng bộ tọa độ trước khi nhận chuyến`
-        );
+      const assigned = await tryAssignDriver(ride, targetDriverId, requestId);
+      if (!assigned) {
+        throw new HttpError(409, 'Bạn đang nhận hoặc thực hiện một chuyến khác');
       }
-
-      if (!invitedOrNearby) {
-        throw new HttpError(403, 'Điểm đón nằm ngoài phạm vi nhận chuyến của bạn');
-      }
-
-      const driverRides = await store.filterByField('driverId', targetDriverId);
-      if (driverRides.some(other => other.id !== ride.id && DRIVER_BUSY_STATUSES.has(other.status))) {
-        throw new HttpError(409, 'Bạn đang thực hiện một chuyến khác, vui lòng hoàn thành trước');
-      }
-
-      const approachStarted = Date.now();
-      const approachRoute = await routeService.getRoute(driverProfile, ride.pickup);
-      events.push(
-        createEventRecord({
-          requestId,
-          source: 'driver',
-          target: 'ride',
-          action: 'DRIVER_ACCEPTED',
-          status: 200,
-          durationMs: Date.now() - approachStarted,
-          detail: `${driverProfile.name} chấp nhận chuyến đi (cách ${approachRoute.distanceKm} km, ~${approachRoute.durationMin} phút)`
-        })
-      );
-
-      const updated = await store.update(ride.id, current => ({
-        ...current,
-        status: 'ASSIGNED',
-        driverId: driverProfile.id,
-        offeredDriverId: null,
-        assignedAt: new Date().toISOString(),
-        approachRoute,
-        events
-      }));
-      sendJson(res, 200, buildRideResponse(updated, driverProfile), requestId);
+      sendJson(res, 200, buildRideResponse(assigned.ride, assigned.driver), requestId);
       return true;
     } finally {
       inFlightRideUpdates.delete(rideId);
@@ -648,9 +694,11 @@ function createRideRoutes(ctx) {
     requireAuth(req, ['admin']);
     const list = await store.list();
     const reconciled = await Promise.all(list.map(r => reconcileRideIfNeeded(r, requestId)));
-    const driverById = await resolveDriversMap(reconciled, requestId);
+    // Chuyến hủy trước khi có tài xế chỉ có Admin đồng bộ lại được khoản hoàn tiền.
+    const visible = reconciled.reverse().filter((ride, index) => index < 50 || ride.paymentSyncPending);
+    const driverById = await resolveDriversMap(visible, requestId);
 
-    const enriched = [...reconciled].reverse().slice(0, 50).map(ride => {
+    const enriched = visible.map(ride => {
       const assignedDrv = ride.driverId ? driverById.get(ride.driverId) || null : null;
       const offeredDrv = !ride.driverId && ride.offeredDriverId ? driverById.get(ride.offeredDriverId) || null : null;
       return buildRideResponse(ride, assignedDrv, offeredDrv, 'admin');
@@ -677,6 +725,14 @@ function createRideRoutes(ctx) {
       }
     }
 
+    // Driver chỉ cần biết tài xế có bận hay không, tránh gọi ngược lại Driver để tải hồ sơ.
+    if (!actor && driverId && requestUrl.searchParams.get('busyOnly') === '1') {
+      const busy = assigningDrivers.has(driverId) ||
+        (await store.filterByField('driverId', driverId)).some(r => DRIVER_BUSY_STATUSES.has(r.status));
+      sendJson(res, 200, { busy }, requestId);
+      return true;
+    }
+
     let rawList;
     let canDriverSeeOpenRide = () => false;
     if (driverId) {
@@ -693,7 +749,7 @@ function createRideRoutes(ctx) {
         !isDriverBusy &&
         !(r.rejectedDriverIds || []).includes(driverId) &&
         r.passengerDriverId !== driverId &&
-        isInvitedOrNearPickup(r, driverId, requestingDriver);
+        isNearPickup(requestingDriver, r.pickup);
 
       rawList = all.filter(r => r.driverId === driverId || canDriverSeeOpenRide(r));
     } else {
@@ -731,6 +787,19 @@ function createRideRoutes(ctx) {
     }
 
     ride = await reconcileRideIfNeeded(ride, requestId);
+    if (ride.status === 'SEARCHING') {
+      // Danh sách lúc tạo chuyến không phản ánh tài xế vừa rời trang hoặc đã từ chối.
+      const online = await callInternalService('driver', '/drivers?onlineOnly=1', 'GET', undefined, undefined, requestId)
+        .catch(() => null);
+      const available = online?.filter(d => d.id !== ride.passengerDriverId && !ride.rejectedDriverIds?.includes(d.id));
+      const nearby = available ? matchDrivers(available, await store.list(), ride.pickup).nearby : null;
+      const offered = nearby?.find(d => d.id === ride.offeredDriverId);
+      sendJson(res, 200, {
+        ...buildRideResponse(ride, null, offered, actor?.role),
+        nearbyDriverCount: nearby?.length ?? null
+      }, requestId);
+      return true;
+    }
     const lookupDriverId = ride.driverId || ride.offeredDriverId;
     const rawDriver = lookupDriverId
       ? await callInternalService('driver', '/drivers/' + encodeURIComponent(lookupDriverId), 'GET', undefined, undefined, requestId)
@@ -864,6 +933,21 @@ function createRideRoutes(ctx) {
 
   async function handleRetryPayment(req, res, rideId, requestId) {
     const actor = requireAuth(req, ['driver', 'admin']);
+    if (inFlightRideUpdates.has(rideId)) {
+      throw new HttpError(409, 'Chuyến đi đang được xử lý, vui lòng thử lại');
+    }
+    inFlightRideUpdates.add(rideId);
+    try {
+      const ride = await retryPayment(actor, rideId, requestId);
+      const result = actor.role === 'admin' ? ride : { ...ride, events: undefined };
+      sendJson(res, 200, result, requestId);
+      return true;
+    } finally {
+      inFlightRideUpdates.delete(rideId);
+    }
+  }
+
+  async function retryPayment(actor, rideId, requestId) {
     const ride = await store.findById(rideId);
     if (!ride) throw new HttpError(404, 'Không tìm thấy chuyến đi');
     if (actor.role !== 'admin' && actor.driverId !== ride.driverId) {
@@ -872,6 +956,7 @@ function createRideRoutes(ctx) {
     if (!['COMPLETED', 'CANCELLED'].includes(ride.status)) {
       throw new HttpError(409, 'Chỉ đồng bộ lại thanh toán cho chuyến đã kết thúc');
     }
+    if (!ride.paymentSyncPending) return ride;
 
     const events = [...(ride.events || [])];
     const syncResult = await syncPaymentForRideStatus(ride, ride.status, events, requestId);
@@ -887,8 +972,7 @@ function createRideRoutes(ctx) {
       throw new HttpError(503, syncResult.paymentSyncError || 'Payment Service vẫn đang gián đoạn');
     }
 
-    sendJson(res, 200, updated, requestId);
-    return true;
+    return updated;
   }
 
   return async function handleRideRoutes(req, res, requestUrl, parts, body, requestId) {

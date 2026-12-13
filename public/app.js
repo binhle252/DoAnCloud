@@ -35,13 +35,13 @@ if (!map && getById('mapStatus')) {
 
 const STORAGE_KEY = 'cloudride_last_ride_id';
 const TRIP_STORAGE_KEY = 'cloudride_last_trip_v1';
-const AUTH_TOKEN_KEY = 'cloudride_auth_token_v1';
 const API_TIMEOUT_MS = 20000;
 
 const RIDE_STEPS = ['SEARCHING', 'ASSIGNED', 'ARRIVED', 'IN_PROGRESS', 'COMPLETED'];
 
 let rideVersion = 0;
 let activeRide = null;
+let cancellingRide = false;
 let restoreController = null;
 let pollTimer = null;
 let countdownTimer = null;
@@ -198,17 +198,11 @@ let displayedRoute = null;
 const formatVnd = amount => new Intl.NumberFormat('vi-VN').format(amount) + ' ₫';
 const formatKm = km => new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 2 }).format(Number(km) || 0) + ' km';
 const formatCountdownSec = sec => (sec >= 60 ? `${Math.floor(sec / 60)}p ${sec % 60}s` : `${sec}s`);
-const apiError = (kind, message, status = 0) => Object.assign(new Error(message), { kind, status });
+const apiError = (kind, message, status = 0, code) => Object.assign(new Error(message), { kind, status, code });
 
 function getStoredAuthToken() {
-  if (typeof window !== 'undefined' && typeof window.__cloudrideAuthToken === 'string' && window.__cloudrideAuthToken) {
-    return window.__cloudrideAuthToken;
-  }
-  try {
-    return localStorage.getItem(AUTH_TOKEN_KEY) || '';
-  } catch {
-    return '';
-  }
+  // Portal quản lý phiên của tab này, kể cả khi trình duyệt chặn lưu trữ.
+  return typeof window !== 'undefined' ? window.__cloudrideAuthToken || '' : '';
 }
 
 const callApi = async (path, body, { method, signal, timeoutMs = 0, allowHttpError = false, headers: extraHeaders } = {}) => {
@@ -233,6 +227,7 @@ const callApi = async (path, body, { method, signal, timeoutMs = 0, allowHttpErr
     Object.assign(headers, extraHeaders);
   }
   const authToken = getStoredAuthToken();
+  const user = authToken && window.__cloudrideAuthUser;
   if (authToken) headers.authorization = 'Bearer ' + authToken;
 
   try {
@@ -243,6 +238,9 @@ const callApi = async (path, body, { method, signal, timeoutMs = 0, allowHttpErr
       signal: controller?.signal || signal
     });
 
+    if (response.status === 401 && user && user === window.__cloudrideAuthUser && authToken === getStoredAuthToken()) {
+      window.dispatchEvent(new CustomEvent('cloudride:session-expired'));
+    }
     let data;
     try {
       data = await response.json();
@@ -255,7 +253,8 @@ const callApi = async (path, body, { method, signal, timeoutMs = 0, allowHttpErr
       throw apiError(
         'http',
         typeof data?.error === 'string' ? data.error : 'Dịch vụ chưa sẵn sàng.',
-        response.status
+        response.status,
+        data?.code
       );
     }
     return data;
@@ -352,7 +351,10 @@ function setQuoteState(state, quote, errorMessage = '') {
   quoteState = state;
   currentQuote = state === 'ready' ? quote : null;
   const isUnserviceable = state === 'ready' && quote?.serviceable === false;
-  getById('retryQuote').hidden = state !== 'error';
+  const retry = getById('retryQuote');
+  const tooFar = isUnserviceable && quote.distanceKm > quote.maxDistanceKm;
+  retry.hidden = state !== 'error' && (!isUnserviceable || tooFar);
+  retry.textContent = isUnserviceable && !tooFar ? 'Tìm lại tài xế' : 'Tính lại giá';
   getById('quoteFeedback').classList.toggle('error', state === 'error' || isUnserviceable);
   getById('fareEstimate').setAttribute('aria-busy', String(state === 'loading'));
 
@@ -364,7 +366,7 @@ function setQuoteState(state, quote, errorMessage = '') {
     getById('fare').textContent = formatVnd(quote.fare);
     if (isUnserviceable) {
       getById('quoteStatus').textContent =
-        quote.unserviceableReason || 'Chưa có tài xế quanh khu vực này.';
+        quote.unserviceableReason || 'Hiện tại không có tài xế gần khu vực bạn đặt.';
     } else if (quote.serviceable === null && quote.unserviceableReason) {
       getById('quoteStatus').textContent = quote.unserviceableReason;
     } else if (quote.demoSpawnWillTrigger) {
@@ -377,6 +379,9 @@ function setQuoteState(state, quote, errorMessage = '') {
         quote.routeSource === 'osrm'
           ? 'Đã tính tuyến đường thực tế OSRM và giá dự kiến.'
           : 'Giá dự kiến đã được cập nhật.';
+      if (quote.nearbyDriverCount > 0) {
+        getById('quoteStatus').textContent += ` Có ${quote.nearbyDriverCount} tài xế gần khu vực bạn.`;
+      }
     }
   } else {
     getById('distance').textContent = '— km';
@@ -492,6 +497,13 @@ function appendSuggestionName(element, name, query) {
 function searchStatus(kind, text, error = false) {
   getById(kind + 'SearchStatus').textContent = text;
   getById(kind + 'SearchStatus').classList.toggle('error', error);
+}
+
+function usableAddress(label) {
+  if (typeof label !== 'string' || ['Đang xác định địa chỉ…', 'Vị trí đã chọn trên bản đồ'].includes(label.trim())) {
+    return '';
+  }
+  return label.trim().slice(0, 200);
 }
 
 function cancelPointAddress(kind) {
@@ -630,6 +642,7 @@ function clearRideResult() {
   restoreController?.abort();
   restoreController = null;
   activeRide = null;
+  cancellingRide = false;
   forgetSavedRide();
 
   if (driverLine) map?.removeLayer(driverLine);
@@ -724,7 +737,7 @@ function createDriverMapMarker(latlng, popup) {
     .bindPopup(popup);
 }
 
-function drawTripPolyline(coords, isEstimated = false) {
+function drawTripPolyline(coords, isEstimated = false, bounds = coords) {
   if (!map || !Array.isArray(coords) || coords.length < 2) return;
   if (line) map.removeLayer(line);
   line = L.polyline(coords, {
@@ -733,7 +746,7 @@ function drawTripPolyline(coords, isEstimated = false) {
     dashArray: isEstimated ? '7 8' : undefined,
     opacity: 0.9
   }).addTo(map);
-  map.fitBounds(coords, { padding: [42, 42], maxZoom: 16 });
+  map.fitBounds(bounds, { padding: [42, 42], maxZoom: 16 });
 }
 
 // ==================== 7. MÀN HÌNH THEO DÕI CHUYẾN (THAY THẾ FORM CŨ) ====================
@@ -754,7 +767,7 @@ function startRidePolling() {
   if (typeof setInterval !== 'function' || !activeRide) return;
 
   const status = activeRide.ride?.status;
-  if (!['SEARCHING', 'ASSIGNED', 'ARRIVED', 'IN_PROGRESS'].includes(status)) {
+  if (!activeRide.ride.paymentSyncPending && !['SEARCHING', 'ASSIGNED', 'ARRIVED', 'IN_PROGRESS'].includes(status)) {
     return;
   }
 
@@ -770,20 +783,19 @@ function startRidePolling() {
     }, 1000);
   }
 
-  // Polling máy chủ mỗi 3 giây (ngừng ngay khi tab ẩn hoặc chuyến kết thúc)
+  // Tiếp tục theo dõi cả chuyến đã kết thúc nếu thanh toán còn chờ đồng bộ.
   pollTimer = setInterval(async () => {
     if (!activeRide || (typeof document !== 'undefined' && document.hidden)) return;
-    if (['COMPLETED', 'CANCELLED'].includes(activeRide.ride?.status)) {
-      stopRidePolling();
-      return;
-    }
-    const version = rideVersion;
     const current = activeRide;
     try {
       const latest = await callApi('rides/' + encodeURIComponent(current.ride.id), undefined, {
         timeoutMs: API_TIMEOUT_MS
       });
-      if (version !== rideVersion || !isValidRideResponse(latest, current.trip)) return;
+      // Một lần hủy hoặc cập nhật mới hơn đã thay thế màn hình cũ.
+      if (current !== activeRide) return;
+      if (latest?.id !== current.ride.id || !isValidRideResponse(latest, current.trip)) {
+        throw apiError('response', 'Thông tin chuyến đi chưa hợp lệ.');
+      }
       showRideResult(latest, current.trip, { focusResult: false });
       const updatedEl = getById('rideUpdated');
       if (updatedEl) {
@@ -791,7 +803,9 @@ function startRidePolling() {
           'Đồng bộ lúc ' + new Date().toLocaleTimeString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
       }
     } catch {
-      // Lần polling tiếp theo tự thử lại
+      if (current !== activeRide) return;
+      const updatedEl = getById('rideUpdated');
+      if (updatedEl) updatedEl.textContent = 'Chưa cập nhật được chuyến đi. Đang thử kết nối lại…';
     }
   }, 3000);
 }
@@ -824,13 +838,14 @@ function renderRideDriverOrSearching(ride) {
     if (driverBox) driverBox.hidden = true;
     if (cancelBanner) cancelBanner.hidden = true;
     const headlineEl = getById('searchingHeadline');
-    if (headlineEl) headlineEl.textContent = 'Đang gửi yêu cầu chuyến đi tới các tài xế gần bạn…';
+    if (headlineEl) headlineEl.textContent = ride.nearbyDriverCount > 0
+      ? 'Đang chờ tài xế nhận chuyến…' : 'Đang tìm xe quanh điểm đón…';
     const hintEl = getById('offeredDriverHint');
     if (hintEl) {
-      if (Array.isArray(ride.candidateDriverIds) && ride.candidateDriverIds.length > 1) {
-        hintEl.textContent = `Đã gửi tới ${ride.candidateDriverIds.length} tài xế trực tuyến trong khu vực (ai nhận trước sẽ đón bạn)`;
-      } else if (ride.offeredDriver?.name) {
-        hintEl.textContent = `Đang chờ tài xế gần nhất phản hồi (${ride.offeredDriver.name} · ${ride.offeredDriver.vehicle})`;
+      if (ride.nearbyDriverCount > 0) {
+        hintEl.textContent = `Có ${ride.nearbyDriverCount} tài xế gần khu vực bạn.`;
+      } else if (ride.nearbyDriverCount === 0) {
+        hintEl.textContent = 'Hiện tại không có tài xế gần khu vực bạn đặt. Hệ thống vẫn đang tìm xe.';
       } else {
         hintEl.textContent = 'Đang quét các tài xế trực tuyến trong khu vực…';
       }
@@ -905,22 +920,36 @@ function renderRidePaymentDetails(ride) {
       note: 'Chuyến đi đã hủy, không phát sinh thu phí.'
     }
   };
-  const payInfo = payBadgeMeta[ride.payment.status] || payBadgeMeta.PENDING;
+  const payInfo = ride.paymentSyncPending
+    ? {
+        label: 'Chờ đồng bộ thanh toán',
+        paid: false,
+        note: 'Hệ thống chưa xác nhận giao dịch. Vui lòng kiểm tra lại trong Lịch sử và Giao dịch.'
+      }
+    : payBadgeMeta[ride.payment.status] || payBadgeMeta.PENDING;
   getById('ridePaymentMethod').textContent = cash ? 'Tiền mặt' : 'Ví trực tuyến giả lập';
   getById('ridePaymentStatus').textContent = payInfo.label;
   getById('ridePaymentStatus').classList.toggle('paid', payInfo.paid);
   getById('ridePaymentNote').textContent = payInfo.note;
 }
 
-function renderRideMapLayers(ride, trip, focusResult) {
+function renderRideMapLayers(ride, trip, previous) {
   if (!map) return;
-  if (Array.isArray(ride.routeGeometry) && ride.routeGeometry.length >= 2) {
-    drawTripPolyline(ride.routeGeometry, ride.routeSource !== 'osrm');
-  }
-
   const simPos = ride.simulatedDriverPos;
-  const carCoords = simPos && isValidPoint(simPos) ? simPos : ride.driver;
-  if (!carCoords || !isValidPoint(carCoords) || !ride.driver) return;
+  const carCoords = isValidPoint(simPos) ? simPos : ride.driver;
+  const showCar = ride.driver && isValidPoint(carCoords);
+  const approach = Array.isArray(ride.approachRoute?.coordinates) ? ride.approachRoute.coordinates : [];
+  // Căn lại khi đổi bước hoặc vừa có vị trí xe, giữ mức thu phóng giữa các lần thăm dò.
+  if (previous?.id !== ride.id || previous?.status !== ride.status || (showCar && !previous?.driver)) {
+    const route = Array.isArray(ride.routeGeometry) && ride.routeGeometry.length >= 2
+      ? ride.routeGeometry
+      : [[trip.pickup.lat, trip.pickup.lng], [trip.destination.lat, trip.destination.lng]];
+    const bounds = ride.status === 'ASSIGNED' && showCar
+      ? [...route, [carCoords.lat, carCoords.lng], ...approach]
+      : route;
+    drawTripPolyline(route, ride.routeSource !== 'osrm', bounds);
+  }
+  if (!showCar) return;
 
   const popup = document.createElement('div');
   popup.textContent = `${ride.driver.name} · ${ride.driver.vehicle} · ${ride.driver.plate}`;
@@ -928,8 +957,8 @@ function renderRideMapLayers(ride, trip, focusResult) {
 
   if (ride.status === 'ASSIGNED') {
     const approachCoords =
-      Array.isArray(ride.approachRoute?.coordinates) && ride.approachRoute.coordinates.length >= 2
-        ? ride.approachRoute.coordinates
+      approach.length >= 2
+        ? approach
         : [
             [carCoords.lat, carCoords.lng],
             [trip.pickup.lat, trip.pickup.lng]
@@ -940,17 +969,6 @@ function renderRideMapLayers(ride, trip, focusResult) {
       dashArray: '5 6'
     }).addTo(map);
   }
-
-  if (focusResult) {
-    map.fitBounds(
-      [
-        [trip.pickup.lat, trip.pickup.lng],
-        [trip.destination.lat, trip.destination.lng],
-        [carCoords.lat, carCoords.lng]
-      ],
-      { padding: [40, 40] }
-    );
-  }
 }
 
 function syncRideTrackerButtons(ride, isFinished) {
@@ -960,7 +978,7 @@ function syncRideTrackerButtons(ride, isFinished) {
   const canCustomerCancel = ['SEARCHING', 'ASSIGNED', 'ARRIVED'].includes(ride.status) || authRole === 'admin';
   if (cancelBtn) {
     cancelBtn.hidden = isFinished || !canCustomerCancel;
-    cancelBtn.disabled = false;
+    cancelBtn.disabled = cancellingRide;
   }
   if (newRideBtn) {
     newRideBtn.hidden = !isFinished;
@@ -968,6 +986,7 @@ function syncRideTrackerButtons(ride, isFinished) {
 }
 
 function showRideResult(ride, trip, { focusResult = true } = {}) {
+  const previous = activeRide?.ride;
   activeRide = { ride, trip };
   rememberRide(ride, trip);
 
@@ -977,7 +996,7 @@ function showRideResult(ride, trip, { focusResult = true } = {}) {
   driverLine = null;
 
   const statusMeta = {
-    SEARCHING: { icon: '…', tag: 'Đang tìm tài xế…', title: 'Đang gửi yêu cầu chuyến đi tới các tài xế gần bạn' },
+    SEARCHING: { icon: '…', tag: 'Đang tìm tài xế…', title: 'Chuyến đi đang chờ xác nhận' },
     ASSIGNED: { icon: '✓', tag: 'Đã có tài xế nhận chuyến', title: 'Tài xế đang di chuyển đến điểm đón' },
     ARRIVED: { icon: '●', tag: 'Tài xế đã đến điểm đón', title: 'Tài xế đang chờ bạn tại điểm đón' },
     IN_PROGRESS: { icon: '→', tag: 'Đang trong chuyến đi', title: 'Đang di chuyển tới điểm đến' },
@@ -1002,7 +1021,7 @@ function showRideResult(ride, trip, { focusResult = true } = {}) {
   renderRideDriverOrSearching(ride);
   renderRidePaymentDetails(ride);
   appendRideRoute(getById('rideRoute'), trip);
-  renderRideMapLayers(ride, trip, focusResult);
+  renderRideMapLayers(ride, trip, previous);
 
   // Thay thế Form đặt xe ở cột trái bằng Màn hình theo dõi chuyến
   bookingComplete = true;
@@ -1019,7 +1038,7 @@ function showRideResult(ride, trip, { focusResult = true } = {}) {
     window.dispatchEvent(new CustomEvent('cloudride:ride-updated', { detail: ride }));
   }
 
-  if (isFinished) stopRidePolling();
+  if (isFinished && !ride.paymentSyncPending) stopRidePolling();
   else startRidePolling();
 }
 
@@ -1325,7 +1344,8 @@ initPlaceSearch('destination');
 // ==================== 8. CHỌN ĐIỂM TRÊN BẢN ĐỒ, ĐỊNH VỊ & BÁO GIÁ OSRM ====================
 
 function selectTripPoint(point, label = '') {
-  if (booking) return;
+  // Khách có thể bấm vào bản đồ để xem đường trong lúc chờ xe.
+  if (booking || (activeRide && !['COMPLETED', 'CANCELLED'].includes(activeRide.ride.status))) return;
   const kind = mode;
   cancelPointAddress(kind);
   clearRideResult();
@@ -1423,7 +1443,7 @@ function requestQuote() {
 }
 
 getById('retryQuote').onclick = () => {
-  if (quoteState !== 'error' || booking) return;
+  if (booking || (quoteState !== 'error' && currentQuote?.serviceable !== false)) return;
   return requestQuote();
 };
 
@@ -1521,14 +1541,23 @@ getById('book').onclick = async () => {
   bookingFailed = false;
   setBookingState(true);
   clearRideResult();
+  const version = rideVersion;
 
   try {
     // Tên và chủ chuyến do server lấy từ token đăng nhập
     const ride = await callApi(
       'rides',
-      { pickup: trip.pickup, destination: trip.destination, method: trip.method },
+      {
+        pickup: trip.pickup,
+        destination: trip.destination,
+        pickupAddress: usableAddress(trip.labels.pickup) || undefined,
+        destinationAddress: usableAddress(trip.labels.destination) || undefined,
+        method: trip.method,
+        expectedFare: currentQuote.fare
+      },
       { timeoutMs: API_TIMEOUT_MS }
     );
+    if (version !== rideVersion) return;
     if (!isValidRideResponse(ride, trip)) {
       throw apiError('response', 'Thông tin chuyến đi chưa hợp lệ.');
     }
@@ -1536,39 +1565,61 @@ getById('book').onclick = async () => {
     if (typeof ride.passengerName === 'string' && ride.passengerName.trim()) trip.name = ride.passengerName;
     showRideResult(ride, trip);
   } catch (err) {
-    if (err.status === 401) {
+    if (version !== rideVersion) return;
+    if (err.code === 'NO_NEARBY_DRIVER') {
+      setQuoteState('ready', { ...currentQuote, serviceable: false, nearbyDriverCount: 0, unserviceableReason: err.message });
+    } else if (err.code === 'FARE_CHANGED') {
+      setQuoteState('error', undefined, 'Giá chuyến đi đã thay đổi. Bấm “Tính lại giá” và kiểm tra trước khi xác nhận.');
+    } else if (err.status === 401) {
       bookingFailed = false;
       requireLogin(bookingErrorMessage(err));
     } else {
+      // Có thể máy chủ đã tạo chuyến nhưng phản hồi lần đầu bị mất.
+      if (err.status === 409 && authUser?.id) {
+        const restored = await restoreLastRide(authUser.id, { activeOnly: true });
+        if (restored || activeTrip !== trip) return;
+      }
       bookingFailed = true;
       showMessage(bookingErrorMessage(err), 'booking');
     }
   } finally {
-    activeTrip = null;
-    setBookingState(false);
+    if (activeTrip === trip) {
+      activeTrip = null;
+      setBookingState(false);
+    }
   }
 };
 
 if (getById('cancelActiveRide')) {
   getById('cancelActiveRide').onclick = async () => {
-    if (!activeRide || booking) return;
+    if (!activeRide || booking || cancellingRide) return;
+    const current = activeRide;
+    const version = rideVersion;
     const btn = getById('cancelActiveRide');
+    cancellingRide = true;
     btn.disabled = true;
     try {
       const updated = await callApi(
-        'rides/' + encodeURIComponent(activeRide.ride.id) + '/status',
+        'rides/' + encodeURIComponent(current.ride.id) + '/status',
         { status: 'CANCELLED' },
         { method: 'PATCH', timeoutMs: API_TIMEOUT_MS }
       );
-      showRideResult(updated, activeRide.trip, { focusResult: false });
+      if (version !== rideVersion || activeRide?.ride.id !== current.ride.id) return;
+      if (getById('rideUpdated')) getById('rideUpdated').textContent = '';
+      showRideResult(updated, current.trip, { focusResult: false });
     } catch (err) {
-      btn.disabled = false;
+      if (version !== rideVersion) return;
       alert(err.message);
+    } finally {
+      if (version === rideVersion) {
+        cancellingRide = false;
+        btn.disabled = false;
+      }
     }
   };
 }
 
-function resetBooking() {
+function resetBooking({ focus = true } = {}) {
   if (booking) return;
   for (const kind of ['pickup', 'destination']) {
     cancelPlaceSearch(kind);
@@ -1580,7 +1631,7 @@ function resetBooking() {
   setMapSelectionMode('pickup');
   getById('bookingForm').hidden = false;
   getById('ride').hidden = true;
-  getById('pickupSearch').focus();
+  if (focus) getById('pickupSearch').focus();
 }
 
 getById('newRide').onclick = () => {
@@ -1607,7 +1658,9 @@ function isSamePoint(pointA, pointB) {
 function isValidRideResponse(ride, trip) {
   const validStatus = ['SEARCHING', 'ASSIGNED', 'ARRIVED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'].includes(ride?.status);
   const needsDriver = !['SEARCHING', 'CANCELLED'].includes(ride?.status);
-  const driverOk = !needsDriver
+  // Khi Driver tạm ngừng, Ride vẫn trả mã tài xế và trạng thái chuyến.
+  const missingProfile = ride?.driver === null && typeof ride.driverId === 'string' && ride.driverId.trim();
+  const driverOk = !needsDriver || missingProfile
     ? true
     : isValidPoint(ride.driver) &&
       ['name', 'vehicle', 'plate'].every(key => typeof ride.driver[key] === 'string' && ride.driver[key].trim());
@@ -1627,7 +1680,7 @@ function isValidRideResponse(ride, trip) {
   );
 }
 
-async function restoreLastRide() {
+async function restoreLastRide(customerId, { activeOnly = false } = {}) {
   let savedId;
   let savedTrip;
   try {
@@ -1637,22 +1690,42 @@ async function restoreLastRide() {
     // Bỏ qua lỗi đọc localStorage
   }
   // Chưa đăng nhập thì không khôi phục (API chuyến đi yêu cầu đăng nhập)
-  if (!savedId || !getStoredAuthToken()) return false;
+  if (activeOnly || (customerId && savedTrip?.userId && savedTrip.userId !== customerId)) savedId = null;
+  if ((!savedId && !customerId) || !getStoredAuthToken()) return false;
 
-  const version = rideVersion;
+  restoreController?.abort();
+  const version = ++rideVersion;
   const controller = new AbortController();
   restoreController = controller;
 
   try {
-    const ride = await callApi('rides/' + encodeURIComponent(savedId), undefined, {
-      signal: controller.signal,
-      timeoutMs: API_TIMEOUT_MS
-    });
+    const options = { signal: controller.signal, timeoutMs: API_TIMEOUT_MS };
+    let ride;
+    if (savedId) {
+      try {
+        ride = await callApi('rides/' + encodeURIComponent(savedId), undefined, options);
+      } catch (error) {
+        if (!customerId || ![403, 404].includes(error.status) || version !== rideVersion) throw error;
+        forgetSavedRide();
+        savedId = null;
+      }
+    }
+    // Chuyến ở máy này có thể đã kết thúc, còn chuyến mới được đặt từ thiết bị khác.
+    if (customerId && (!ride || ['COMPLETED', 'CANCELLED'].includes(ride.status))) {
+      const rides = await callApi('rides?userId=' + encodeURIComponent(customerId), undefined, options);
+      const active = rides.find(r => r.userId === customerId && ['SEARCHING', 'ASSIGNED', 'ARRIVED', 'IN_PROGRESS'].includes(r.status));
+      if (active) {
+        savedId = null;
+        ride = active;
+      }
+      if (!ride) return false;
+    }
     if (version !== rideVersion) return false;
 
     if (
       !isValidRideResponse(ride) ||
-      ride.id !== savedId ||
+      (savedId && ride.id !== savedId) ||
+      (customerId && ride.userId !== customerId) ||
       !isValidPoint(ride.pickup) ||
       !isValidPoint(ride.destination)
     ) {
@@ -1666,6 +1739,8 @@ async function restoreLastRide() {
       isSamePoint(savedTrip.pickup, ride.pickup) &&
       isSamePoint(savedTrip.destination, ride.destination);
 
+    if (pickupMarker) map?.removeLayer(pickupMarker);
+    if (destinationMarker) map?.removeLayer(destinationMarker);
     pickup = { ...ride.pickup };
     destination = { ...ride.destination };
     const savedName = metadataMatches && typeof savedTrip.name === 'string' ? savedTrip.name.trim() : '';
@@ -1690,10 +1765,7 @@ async function restoreLastRide() {
       else destinationMarker = marker;
 
       const savedLabel = metadataMatches ? savedTrip.labels?.[kind] : '';
-      const label =
-        typeof savedLabel === 'string' && savedLabel.trim() && savedLabel !== 'Đang xác định địa chỉ…'
-          ? savedLabel.slice(0, 1000)
-          : '';
+      const label = usableAddress(ride[kind + 'Address']) || usableAddress(savedLabel);
       trip.addressVersions[kind] = pointDetails[kind].request;
 
       if (label) {
@@ -1705,16 +1777,6 @@ async function restoreLastRide() {
       }
       trip.labels[kind] = pointDetails[kind].label;
     }
-
-    drawTripPolyline(
-      Array.isArray(ride.routeGeometry) && ride.routeGeometry.length >= 2
-        ? ride.routeGeometry
-        : [
-            [pickup.lat, pickup.lng],
-            [destination.lat, destination.lng]
-          ],
-      ride.routeSource !== 'osrm'
-    );
 
     setQuoteState('ready', { fare: ride.fare, distanceKm: ride.distanceKm, durationMin: ride.durationMin });
     showRideResult(ride, trip, { focusResult: false });
@@ -1733,21 +1795,26 @@ async function restoreLastRide() {
 }
 
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-  // Đăng nhập / đăng xuất: giữ form đặt xe, chỉ ẩn màn hình theo dõi chuyến của tài khoản trước
+  // Xóa dữ liệu chuyến của khách cũ trước khi chuyển tài khoản.
+  let sessionUserId = window.__cloudrideAuthUser?.id;
   window.addEventListener('cloudride:auth-changed', event => {
     const user = event?.detail?.user || null;
+    if (sessionUserId && sessionUserId !== user?.id) {
+      activeTrip = null;
+      setBookingState(false);
+      resetBooking({ focus: false });
+      getById('method').value = 'cash';
+    }
+    sessionUserId = user?.id;
     if (user) {
       if (messageSource === 'auth') showMessage();
-      if (bookingComplete && activeRide?.ride?.userId && activeRide.ride.userId !== user.id) clearRideResult();
       if (user.role === 'customer' && !bookingComplete && typeof window.location !== 'undefined') {
-        restoreLastRide().then(restored => {
-          if (!restored && !pickup && !destination) {
+        restoreLastRide(user.id).then(restored => {
+          if (!restored && window.__cloudrideAuthUser?.id === user.id && !pickup && !destination) {
             locateCurrentPickup({ silent: true });
           }
         });
       }
-    } else if (bookingComplete) {
-      clearRideResult();
     }
     syncBookingButton();
   });
@@ -1775,8 +1842,5 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
 
 setQuoteState('idle');
 setBookingState(false);
-restoreLastRide().then(restored => {
-  if (!restored && getStoredAuthToken() && typeof window !== 'undefined' && typeof window.location !== 'undefined') {
-    locateCurrentPickup({ silent: true });
-  }
-});
+// Nếu Portal chưa xác nhận phiên, chờ sự kiện auth-changed để tránh tải trùng chuyến.
+if (typeof window !== 'undefined' && window.__cloudrideAuthUser?.role === 'customer') restoreLastRide();

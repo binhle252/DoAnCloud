@@ -1,5 +1,6 @@
 const { describe, test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const { connectDrivers, prepareCityDrivers } = require('../test-utils/driver-tabs');
 const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -59,6 +60,7 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
 
   before(async () => {
     dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudride-rbac-'));
+    prepareCityDrivers(dataDir);
     proc = spawn(process.execPath, ['start.js'], {
       cwd: ROOT,
       env: {
@@ -74,6 +76,7 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
       stdio: 'ignore'
     });
     assert.ok(await waitForApiHealth(baseUrl), 'Stack RBAC phải sẵn sàng');
+    await connectDrivers(baseUrl);
   });
 
   after(async () => {
@@ -81,9 +84,9 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
     if (dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
-  test('đăng nhập 4 tài khoản mẫu dễ nhớ, từ chối sai mật khẩu (401), cấm tự đăng ký admin (403)', async () => {
+  test('đăng nhập tài khoản mẫu, từ chối sai mật khẩu (401), cấm tự đăng ký admin (403)', async () => {
     const [badStatus] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0911111111', password: 'wrong-password' }
+      body: { phone: '0398476100', password: 'wrong-password' }
     });
     assert.equal(badStatus, 401);
 
@@ -93,22 +96,22 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
     assert.equal(admRegStatus, 403);
 
     const [loginStatus, loginBody] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0911111111', password: '123456' }
+      body: { phone: '0398476100', password: '123456' }
     });
     assert.equal(loginStatus, 200);
     assert.equal(loginBody.user.role, 'customer');
     assert.equal(loginBody.user.passwordHash, undefined);
     assert.ok(loginBody.token);
 
-    // Kiểm tra đủ 4 tài khoản mẫu (1 khách, 2 tài xế d1/d2, 1 admin)
+    // Kiểm tra liên kết giữa tài khoản đăng nhập và hồ sơ tài xế.
     const [d1Status, d1Login] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0922222222', password: '123456' }
+      body: { phone: '0398476103', password: '123456' }
     });
     assert.equal(d1Status, 200);
     assert.equal(d1Login.user.driverId, 'd1');
 
     const [d2Status, d2Login] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0922222223', password: '123456' }
+      body: { phone: '0398476104', password: '123456' }
     });
     assert.equal(d2Status, 200);
     assert.equal(d2Login.user.driverId, 'd2');
@@ -123,7 +126,7 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
       token: loginBody.token
     });
     assert.equal(meStatus, 200);
-    assert.equal(meBody.user.id, 'demo-customer');
+    assert.equal(meBody.user.id, 'user1');
 
     // Chuẩn SĐT Grab Việt Nam (10 số đầu 03/05/07/08/09 hoặc +84)
     for (const invalidPhone of ['090123456', '09012345678', '0123456789']) {
@@ -147,7 +150,7 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
 
   test('đăng ký tài xế pending -> Admin duyệt/khóa tài xế (RBAC 401/403) và kiểm chứng đặt xe bỏ qua tài xế bị khóa', async () => {
     const [custLoginStatus, custAuth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0911111111', password: '123456' }
+      body: { phone: '0398476100', password: '123456' }
     });
     assert.equal(custLoginStatus, 200);
 
@@ -166,6 +169,9 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
     assert.equal(newDrvAuth.user.role, 'driver');
     assert.equal(newDrvAuth.driver.approvalStatus, 'pending');
     const newDriverId = newDrvAuth.driver.id;
+    assert.equal(newDriverId, 'd11');
+    assert.equal(newDrvAuth.user.id, 'user16');
+    assert.equal(newDrvAuth.user.driverId, newDriverId);
 
     // Duplicate phone blocked (409)
     const [dupStatus] = await request(baseUrl, '/api/auth/register', {
@@ -177,7 +183,8 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
     const [pubStatus, pubDrivers] = await request(baseUrl, '/api/drivers');
     assert.equal(pubStatus, 200);
     assert.equal(pubDrivers.some(d => d.id === newDriverId), false);
-    assert.equal(pubDrivers.some(d => d.id === 'd3'), false);
+    assert.equal(pubDrivers.length, 10);
+    assert.ok(pubDrivers.some(d => d.id === 'd3' && d.name === 'Khôi2'));
 
     // Non-admin blocked from admin endpoints (401/403)
     const [unauthAll] = await request(baseUrl, '/api/drivers?includeAll=1');
@@ -208,8 +215,11 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
       token: admAuth.token
     });
     assert.equal(allStatus, 200);
-    assert.ok(allDrivers.some(d => d.id === 'd3' && d.approvalStatus === 'pending'));
+    assert.ok(allDrivers.some(d => d.id === 'd3' && d.approvalStatus === 'approved'));
     assert.ok(allDrivers.some(d => d.id === newDriverId && d.approvalStatus === 'pending'));
+    const pending = allDrivers.find(d => d.id === newDriverId);
+    assert.equal(pending.lat, null);
+    assert.equal(pending.lng, null);
 
     // Approve new driver & lock d1
     const [appStatus, appBody] = await request(baseUrl, `/api/drivers/${newDriverId}/status`, {
@@ -270,10 +280,10 @@ describe('CloudRide Auth, RBAC Driver Approval & Ride Lifecycle', () => {
 
   test('vòng đời chuyến tiền mặt (SEARCHING -> ASSIGNED -> ARRIVED -> IN_PROGRESS -> COMPLETED chốt CAPTURED) và hủy chuyến', async () => {
     const [, custAuth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0911111111', password: '123456' }
+      body: { phone: '0398476100', password: '123456' }
     });
     const [, d1Auth] = await request(baseUrl, '/api/auth/login', {
-      body: { phone: '0922222222', password: '123456' }
+      body: { phone: '0398476103', password: '123456' }
     });
 
     // Đặt chuyến gần d1 với tiền mặt -> SEARCHING, offeredDriver là d1, payment PENDING

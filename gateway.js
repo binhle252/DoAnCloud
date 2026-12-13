@@ -18,6 +18,7 @@ const path = require('node:path');
 const { createPlaceSearch } = require('./places');
 const { createRouteService } = require('./routing');
 const { verifyToken } = require('./auth');
+const { parseRequestUrl, gatewayClientIp, createRateLimit } = require('./http-utils');
 
 const searchPlaces = createPlaceSearch();
 const routeService = createRouteService();
@@ -152,39 +153,15 @@ async function checkServicesHealth() {
 
 // Giới hạn tốc độ nhẹ trong bộ nhớ cho các điểm chuyển tiếp công khai (Photon/OSRM bên ngoài)
 // để một IP không thể làm cạn hạn mức API của cả hệ thống.
-const RATE_WINDOW_MS = 60_000;
-const RELAY_RATE_MAX = Number(process.env.RELAY_RATE_LIMIT_MAX || 60);
-const relayHits = new Map(); // ip -> { count, windowStart }
-
-function hitRelayRateLimit(ip) {
-  if (!ip || RELAY_RATE_MAX <= 0) return false;
-  const now = Date.now();
-  const bucket = relayHits.get(ip);
-  if (!bucket || now - bucket.windowStart >= RATE_WINDOW_MS) {
-    relayHits.set(ip, { count: 1, windowStart: now });
-    if (relayHits.size > 5000) {
-      for (const [k, v] of relayHits) {
-        if (now - v.windowStart >= RATE_WINDOW_MS) relayHits.delete(k);
-      }
-    }
-    return false;
-  }
-  bucket.count += 1;
-  return bucket.count > RELAY_RATE_MAX;
-}
-
-function getIpOf(req) {
-  const fwd = req.headers['x-forwarded-for'];
-  const first = typeof fwd === 'string' ? fwd.split(',')[0].trim() : '';
-  return first || req.socket?.remoteAddress || '';
-}
+const hitRelayRateLimit = createRateLimit(process.env.RELAY_RATE_LIMIT_MAX, 60);
+const hitQuoteRateLimit = createRateLimit(process.env.QUOTE_RATE_LIMIT_MAX, 30);
 
 async function handlePlaceLookup(req, res, requestUrl, requestId) {
   if (req.method !== 'GET') {
     res.setHeader('allow', 'GET');
     return sendJson(res, 405, { error: 'Chỉ hỗ trợ tra cứu địa điểm bằng GET' }, requestId);
   }
-  if (hitRelayRateLimit(getIpOf(req))) {
+  if (hitRelayRateLimit(gatewayClientIp(req))) {
     return sendJson(res, 429, { error: 'Bạn tra cứu quá nhiều lần, vui lòng chờ một phút' }, requestId);
   }
 
@@ -213,7 +190,7 @@ async function handleRouteLookup(req, res, requestUrl, requestId) {
     res.setHeader('allow', 'GET');
     return sendJson(res, 405, { error: 'Chỉ hỗ trợ lấy tuyến đường bằng GET' }, requestId);
   }
-  if (hitRelayRateLimit(getIpOf(req))) {
+  if (hitRelayRateLimit(gatewayClientIp(req))) {
     return sendJson(res, 429, { error: 'Bạn tra cứu quá nhiều lần, vui lòng chờ một phút' }, requestId);
   }
 
@@ -238,11 +215,15 @@ async function handleRouteLookup(req, res, requestUrl, requestId) {
 
 async function proxyApiRequest(req, res, requestUrl, requestId) {
   const routeKey = requestUrl.pathname.split('/')[2];
-  const baseUrl = apiRoutes[routeKey];
+  const baseUrl = Object.hasOwn(apiRoutes, routeKey) && apiRoutes[routeKey];
   if (!baseUrl) {
     return sendJson(res, 404, { error: 'Đường dẫn API không tồn tại' }, requestId);
   }
 
+  const clientIp = gatewayClientIp(req);
+  if (routeKey === 'quote' && req.method === 'POST' && hitQuoteRateLimit(clientIp)) {
+    return sendJson(res, 429, { error: 'Bạn đã yêu cầu báo giá quá nhiều lần. Vui lòng chờ một phút.' }, requestId);
+  }
   const hasBody = !['GET', 'HEAD'].includes(req.method);
   const rawBody = hasBody ? await readBody(req) : '';
 
@@ -254,6 +235,8 @@ async function proxyApiRequest(req, res, requestUrl, requestId) {
   if (INTERNAL_TOKEN) {
     headers['x-internal-token'] = INTERNAL_TOKEN;
   }
+  // Chỉ chuyển IP mà Gateway đã xác định. Không sao chép header của khách.
+  if (routeKey === 'auth') headers['x-cloudride-client-ip'] = clientIp;
   if (typeof req.headers.authorization === 'string' && req.headers.authorization.trim()) {
     headers.authorization = req.headers.authorization.trim();
   }
@@ -270,18 +253,19 @@ async function proxyApiRequest(req, res, requestUrl, requestId) {
     throw new GatewayError(502, 'Không kết nối được dịch vụ');
   }
 
+  const responseBody = await upstream.text();
   res.writeHead(upstream.status, {
+    ...securityHeaders,
     'content-type': 'application/json; charset=utf-8',
     'x-request-id': requestId
   });
-  return res.end(await upstream.text());
+  return res.end(responseBody);
 }
 
 // ==================== 5. MÁY CHỦ HTTP CHÍNH CỦA GATEWAY ====================
 
 const server = http.createServer(async (req, res) => {
   const startTime = Date.now();
-  const requestUrl = new URL(req.url, 'http://localhost');
   // Chỉ tin x-request-id do chính hệ thống sinh (định dạng req-…); người dùng gửi ID tự chế
   // không được phép ghi đè vào nhật ký truy vết.
   const incomingReqId =
@@ -289,6 +273,8 @@ const server = http.createServer(async (req, res) => {
       ? req.headers['x-request-id'].trim()
       : '';
   const requestId = incomingReqId || 'req-' + crypto.randomUUID().slice(0, 8);
+  const requestUrl = parseRequestUrl(req.url);
+  if (!requestUrl) return sendJson(res, 400, { error: 'Đường dẫn không hợp lệ' }, requestId);
 
   res.on('finish', () => {
     if (requestUrl.pathname.startsWith('/api/') || requestUrl.pathname === '/health') {

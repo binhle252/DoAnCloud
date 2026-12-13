@@ -10,9 +10,9 @@ CloudRide là ứng dụng đặt xe kiến trúc **Microservices**, viết bằ
 
 1. **API Gateway (`gateway.js`, cổng 3000):** Cổng duy nhất nhận yêu cầu từ trình duyệt, phục vụ giao diện web, tìm địa điểm (`places.js`) và chỉ đường OSRM (`routing.js`).
 2. **User Service (`services/user.js`, cổng 3001):** Đăng ký SĐT 10 số chuẩn VN, đăng nhập, quản lý tài khoản và xác thực Token.
-3. **Driver Service (`services/driver.js`, cổng 3002):** Quản lý tài xế, duyệt/từ chối/khóa tài xế (Admin), Online/Offline, nộp lại hồ sơ và cập nhật tọa độ kèm delay 5 giây.
+3. **Driver Service (`services/driver.js`, cổng 3002):** Quản lý tài xế, duyệt/từ chối/khóa tài xế (Admin), Online/Offline, nộp lại hồ sơ và cập nhật tọa độ kèm delay 5 giây. Hàm `handlePresence` theo dõi từng tab. Hàm `liveProfile` chỉ báo trực tuyến khi tài xế bật nhận chuyến và còn ít nhất một tab đang kết nối.
 4. **Payment Service (`services/payment.js`, cổng 3003):** Tạo, giữ tiền tạm (`AUTHORIZED`), chốt (`CAPTURED`), hủy hoặc hoàn tiền giả lập (`REFUNDED`) hỗ trợ idempotent.
-5. **Ride Service (`services/ride.js`, cổng 3004):** Báo giá OSRM, kiểm tra đăng nhập khách hàng, điều phối Broadcast (ai nhận trước được trước) trong bán kính 15 km, quản lý State Machine chuyến đi và ghi Event Log phân tán theo `x-request-id`.
+5. **Ride Service (`services/ride.js`, cổng 3004):** Báo giá OSRM, kiểm tra đăng nhập khách hàng, điều phối Broadcast (ai nhận trước được trước) trong bán kính 5 km, quản lý State Machine chuyến đi và ghi Event Log phân tán theo `x-request-id`.
 
 ---
 
@@ -88,7 +88,7 @@ Bạn nên mở các file đúng theo thứ tự dưới đây để hiểu từ
 
 4. **Tại sao `storage.js` có 2 chế độ (JSON và PostgreSQL) và ghi qua file `.tmp`?**
    - Khi chạy Docker Compose (4 volume `/data`) hoặc máy cá nhân (không có `DATABASE_URL`), dữ liệu lưu thành file `data/<service>.json`. Khi ghi, code ghi ra file `.tmp` trước rồi mới đổi tên (`renameSync`) để nếu container bị tắt đột ngột thì file JSON chính không bị hỏng.
-   - Khi deploy lên Heroku + Neon Cloud (có `DATABASE_URL` và khóa `REQUIRE_POSTGRES=1` / `DYNO`), hệ thống lưu vào 4 bảng PostgreSQL (`cloudride_user`, `cloudride_driver`, `cloudride_payment`, `cloudride_ride`) kèm `UNIQUE INDEX` chống trùng dữ liệu, và tự đồng bộ lại 4 tài khoản demo nếu bản ghi cũ còn SĐT trước đây.
+   - Khi deploy lên Heroku + Neon Cloud (có `DATABASE_URL` và khóa `REQUIRE_POSTGRES=1` / `DYNO`), hệ thống lưu vào 4 bảng PostgreSQL (`cloudride_user`, `cloudride_driver`, `cloudride_payment`, `cloudride_ride`) kèm `UNIQUE INDEX` chống trùng dữ liệu, và tự đồng bộ lại 14 tài khoản mẫu trong `services/demo-data.js` nếu bản ghi cũ còn SĐT trước đây.
 
 5. **Bắt buộc đăng nhập, RBAC 3 vai trò và chống IDOR được kiểm tra ở đâu?**
    - Trên giao diện (`public/app.js` + `public/portal.js`): khách chưa đăng nhập vẫn xem được báo giá OSRM, nhưng bấm **Xác nhận đặt xe** sẽ phát sự kiện `cloudride:require-login` mở modal đăng nhập mà không làm mất điểm đón/đến.
@@ -106,10 +106,10 @@ Bạn nên mở các file đúng theo thứ tự dưới đây để hiểu từ
 | :--- | :--- | :--- |
 | Tính tuyến OSRM thực tế & nội suy vị trí xe | `routing.js` + `service.js` | `createRouteService`, `interpolateAlongPolyline`, `computeSimulatedDriverPos` |
 | Lọc địa điểm hành chính rộng & tra cứu Photon | `places.js` | `isBroadAdministrativeResult`, `createPlaceSearch` |
-| Bắt buộc đăng nhập, Broadcast 15 km, `DEMO_SPAWN` & State Machine chuyến | `services/ride.js` | `handleCreateRide`, `handleRespondRide`, `handleUpdateRideStatus`, `reconcileRideIfNeeded` |
+| Bắt buộc đăng nhập, tìm xe trong 5 km & State Machine chuyến | `services/ride.js` | `handleCreateRide`, `handleRespondRide`, `handleUpdateRideStatus`, `reconcileRideIfNeeded` |
 | Gọi HTTP giữa các microservice + ghi Event Log thật | `service.js` | `callInternalService(...)`, `createEventRecord(...)` |
 | Duyệt / từ chối / khóa / Online-Offline / delay 5s tài xế | `services/driver.js` | `handleUpdateApprovalStatus`, `handleUpdateAvailability`, `handleUpdateLocation` |
-| Đăng ký SĐT 10 số VN / Đăng nhập (`0911111111`, `admin`/`admin`) | `services/user.js` + `auth.js` | `normalizeVietnamPhone`, `handleRegister`, `handleLogin` |
+| Đăng ký SĐT 10 số VN / Đăng nhập (`0398476100`, `admin`/`admin`) | `services/user.js` + `auth.js` | `normalizeVietnamPhone`, `handleRegister`, `handleLogin` |
 | State Machine thanh toán & đồng bộ lại (`retry-payment`) | `services/payment.js` + `services/ride.js` | `createPaymentRoutes`, `syncPaymentForRideStatus`, `handleRetryPayment` |
 | Định tuyến `/api/*`, OSRM `/api/route` & đo latency `/api/health` | `gateway.js` | `apiRoutes`, `proxyApiRequest(...)`, `checkServicesHealth` |
 | Ghi file JSON atomic & đồng bộ Neon PostgreSQL | `storage.js` | `createJsonStore` (`save`), `createPostgresStore`, `isSeedUserOutdated` |

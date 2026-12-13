@@ -62,7 +62,8 @@ async function verifyPassword(password, stored) {
  * Mặc định token có hạn sử dụng 7 ngày (`ttlMs`).
  */
 function signToken(payload, ttlMs = 7 * 24 * 3600 * 1000) {
-  const claims = { ...payload, exp: Date.now() + ttlMs };
+  // Không tái sử dụng phiên đăng nhập phát hành trước khi đổi ID tài khoản.
+  const claims = { ...payload, version: 2, exp: Date.now() + ttlMs };
   const body = Buffer.from(JSON.stringify(claims)).toString('base64url');
   const sig = crypto.createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
   return `${body}.${sig}`;
@@ -94,7 +95,7 @@ function verifyToken(authHeader) {
   try {
     const claims = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
     // Từ chối nếu thiếu id hoặc token đã quá hạn `exp`
-    if (!claims || typeof claims.id !== 'string' || !Number.isFinite(claims.exp) || claims.exp <= Date.now()) {
+    if (claims?.version !== 2 || typeof claims.id !== 'string' || !Number.isFinite(claims.exp) || claims.exp <= Date.now()) {
       return null;
     }
     return claims;

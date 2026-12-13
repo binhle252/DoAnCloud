@@ -5,7 +5,6 @@
 
 function createPaymentRoutes(ctx) {
   const {
-    crypto,
     store,
     HttpError,
     sendJson,
@@ -29,7 +28,6 @@ function createPaymentRoutes(ctx) {
       const nowIso = new Date().toISOString();
       const initialStatus = body.method === 'cash' ? 'PENDING' : 'AUTHORIZED';
       const record = {
-        id: crypto.randomUUID(),
         rideId: body.rideId,
         amount: body.amount,
         method: body.method,

@@ -6,15 +6,15 @@
  *     - Có DATABASE_URL      --> PostgreSQLStore : Lưu vào bảng `cloudride_<tên>` (dùng trên Neon / Heroku)
  *     - Không có DATABASE_URL -> JsonStore       : Lưu vào file `data/<tên>.json` (dùng cục bộ / Docker volume)
  *
- *   Cả hai chế độ đều có cùng bộ hàm: init, list, findById, findByField, filterByField, insert, update, ping, close.
+ *   Cả hai chế độ đều có cùng bộ hàm: init, list, findById, findByField, filterByField, nextId, insert, update, ping, close.
  *   Nhờ vậy code nghiệp vụ trong service.js không cần quan tâm bên dưới đang lưu bằng JSON hay PostgreSQL.
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
 
-// Chỉ cho phép tạo kho dữ liệu cho 4 dịch vụ hợp lệ
-const ALLOWED_SERVICES = new Set(['user', 'driver', 'payment', 'ride']);
+// Mỗi dịch vụ có bộ đếm riêng. Không dùng số dòng làm mã mới.
+const ID_PREFIX = { user: 'user', driver: 'd', payment: 'payment', ride: 'ride' };
 
 // Danh sách trắng các tên trường được phép tìm kiếm (giúp chống SQL Injection ở truy vấn PostgreSQL JSONB)
 const ALLOWED_FIELDS = new Set(['rideId', 'userId', 'driverId', 'phone', 'username']);
@@ -37,18 +37,21 @@ function isSeedUserOutdated(existing, rec) {
 function createJsonStore(serviceName, defaultRecords) {
   const dir = process.env.DATA_DIR || path.join(__dirname, 'data');
   const file = path.join(dir, `${serviceName}.json`);
+  const prefix = ID_PREFIX[serviceName];
+  const counterFile = path.join(dir, serviceName + '.seq');
   let records = [];
+  let lastNumber = 0;
 
   /**
    * Ghi dữ liệu xuống đĩa theo kiểu an toàn (atomic write):
    * Ghi ra file tạm `.tmp` trong cùng thư mục DATA_DIR trước, rồi mới đổi tên đè lên file chính.
    * Cách này tránh hỏng hoặc mất trắng file JSON nếu container bị tắt đột ngột giữa lúc đang ghi.
    */
-  const save = () => {
-    const tmp = `${file}.tmp`;
+  const writeAtomic = (target, content) => {
+    const tmp = target + '.tmp';
     try {
-      fs.writeFileSync(tmp, JSON.stringify(records, null, 2));
-      fs.renameSync(tmp, file);
+      fs.writeFileSync(tmp, content);
+      fs.renameSync(tmp, target);
     } catch (err) {
       try {
         if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
@@ -59,8 +62,19 @@ function createJsonStore(serviceName, defaultRecords) {
     }
   };
 
+  const save = () => writeAtomic(file, JSON.stringify(records, null, 2));
+
+  // JSON chạy một tiến trình cho mỗi dịch vụ. Lưu số trước khi gọi Payment
+  // để không dùng lại mã chuyến khi dịch vụ khởi động lại giữa chừng.
+  function nextId() {
+    if (!Number.isSafeInteger(lastNumber + 1)) throw Error('Bộ đếm ID không hợp lệ');
+    writeAtomic(counterFile, String(++lastNumber));
+    return prefix + lastNumber;
+  }
+
   return {
     mode: 'json',
+    nextId,
 
     // Khởi tạo thư mục, đọc file JSON sẵn có và nạp bổ sung các bản ghi mẫu còn thiếu
     async init() {
@@ -93,6 +107,10 @@ function createJsonStore(serviceName, defaultRecords) {
         }
       }
       if (changed) save();
+      const saved = fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8')) : 0;
+      if (!Number.isSafeInteger(saved) || saved < 0) throw Error('Bộ đếm ID không hợp lệ');
+      const pattern = new RegExp('^' + prefix + '([1-9][0-9]*)$');
+      lastNumber = records.reduce((max, row) => Math.max(max, Number(pattern.exec(row.id)?.[1] || 0)), saved);
     },
 
     // Lấy toàn bộ danh sách bản ghi
@@ -117,13 +135,22 @@ function createJsonStore(serviceName, defaultRecords) {
       return records.filter(x => x[field] === value);
     },
 
-    // Thêm bản ghi mới (bỏ qua nếu trùng id) và lưu ngay xuống file
+    // Không tạo thêm thanh toán khi nhận lại yêu cầu của cùng chuyến.
     async insert(record) {
-      if (!records.some(x => x.id === record.id)) {
-        records.push(record);
-        save();
+      if (serviceName === 'payment' && record.rideId) {
+        const existing = records.find(x => x.rideId === record.rideId);
+        if (existing) return existing;
       }
-      return record;
+      const row = { ...record, id: record.id ?? nextId() };
+      if (records.some(x => x.id === row.id)) throw Error('Trùng ID ' + row.id);
+      records.push(row);
+      try {
+        save();
+      } catch (err) {
+        records.pop();
+        throw err;
+      }
+      return row;
     },
 
     // Cập nhật 1 bản ghi theo id (nhận object cần gộp hoặc hàm chuyển đổi `current => next`)
@@ -160,17 +187,36 @@ function createPostgresStore(serviceName, defaultRecords) {
     connectionString,
     ssl: needsSsl ? { rejectUnauthorized } : false
   });
+  // pg tự loại kết nối rỗi đã bị đóng. Chỉ ghi mã lỗi, không in chuỗi kết nối.
+  pool.on('error', err => {
+    console.warn(`[${serviceName}] Mất kết nối PostgreSQL đang rỗi (${err.code || 'UNKNOWN'})`);
+  });
 
   // Mỗi microservice có 1 bảng riêng: cloudride_user, cloudride_driver, cloudride_payment, cloudride_ride
   const table = `cloudride_${serviceName}`;
 
+  const prefix = ID_PREFIX[serviceName];
+  const sequence = table + '_id_seq';
+
+  async function nextId() {
+    const result = await pool.query(`SELECT nextval('${sequence}') AS n`);
+    return prefix + result.rows[0].n;
+  }
+
   return {
     mode: 'postgres',
+    nextId,
 
     // Tạo bảng nếu chưa có, tạo chỉ mục duy nhất (UNIQUE INDEX) và chèn dữ liệu mẫu
     async init() {
+      // ICU sắp xếp theo phần số khi ORDER BY id trên Neon (d2 đứng trước d10).
+      const icu = await pool.query("SELECT 1 FROM pg_collation WHERE collprovider = 'i' LIMIT 1");
+      if (icu.rowCount) {
+        await pool.query("CREATE COLLATION IF NOT EXISTS cloudride_numeric (provider = icu, locale = 'und-u-kn-true')");
+      }
+      const order = icu.rowCount ? 'COLLATE cloudride_numeric' : '';
       await pool.query(
-        `CREATE TABLE IF NOT EXISTS ${table} (id TEXT PRIMARY KEY, data JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`
+        `CREATE TABLE IF NOT EXISTS ${table} (id TEXT ${order} PRIMARY KEY, data JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`
       );
       if (serviceName === 'user') {
         await pool.query(
@@ -215,11 +261,16 @@ function createPostgresStore(serviceName, defaultRecords) {
           ]);
         }
       }
+      // Khởi tạo sau dữ liệu mẫu. Không đặt lại số đã cấp khi khởi động lại.
+      const result = await pool.query(
+        `SELECT COALESCE(MAX(substring(id FROM '^${prefix}([1-9][0-9]*)$')::bigint), 0) + 1 AS start_at FROM ${table}`
+      );
+      await pool.query(`CREATE SEQUENCE IF NOT EXISTS ${sequence} START WITH ${result.rows[0].start_at}`);
     },
 
     // Lấy toàn bộ bản ghi theo thứ tự tạo cũ -> mới
     async list() {
-      const res = await pool.query(`SELECT data FROM ${table} ORDER BY created_at ASC`);
+      const res = await pool.query(`SELECT data FROM ${table} ORDER BY created_at, id`);
       return res.rows.map(r => r.data);
     },
 
@@ -242,19 +293,20 @@ function createPostgresStore(serviceName, defaultRecords) {
     async filterByField(field, value) {
       assertValidField(field);
       const res = await pool.query(
-        `SELECT data FROM ${table} WHERE data->>'${field}' = $1 ORDER BY created_at ASC`,
+        `SELECT data FROM ${table} WHERE data->>'${field}' = $1 ORDER BY created_at, id`,
         [value]
       );
       return res.rows.map(r => r.data);
     },
 
-    // Thêm bản ghi mới vào bảng PostgreSQL
+    // Từ chối trùng khóa để không trả về bản ghi chưa từng được lưu.
     async insert(record) {
+      const row = { ...record, id: record.id ?? await nextId() };
       await pool.query(
-        `INSERT INTO ${table} (id, data) VALUES ($1, $2::jsonb) ON CONFLICT (id) DO NOTHING`,
-        [record.id, JSON.stringify(record)]
+        `INSERT INTO ${table} (id, data) VALUES ($1, $2::jsonb)`,
+        [row.id, JSON.stringify(row)]
       );
-      return record;
+      return row;
     },
 
     // Đọc bản ghi hiện tại với khóa hàng (SELECT ... FOR UPDATE) rồi mới áp dụng thay đổi:
@@ -304,7 +356,7 @@ function createPostgresStore(serviceName, defaultRecords) {
 // ==================== 3. HÀM KHỞI TẠO KHO DỮ LIỆU CHUNG ====================
 
 function createStore(serviceName, defaultRecords = []) {
-  if (!ALLOWED_SERVICES.has(serviceName)) {
+  if (!Object.hasOwn(ID_PREFIX, serviceName)) {
     throw Error(`Unknown service: ${serviceName}`);
   }
   const requirePostgres = process.env.REQUIRE_POSTGRES === '1' || Boolean(process.env.DYNO);
@@ -318,4 +370,4 @@ function createStore(serviceName, defaultRecords = []) {
     : createJsonStore(serviceName, defaultRecords);
 }
 
-module.exports = { createStore };
+module.exports = { createStore, ID_PREFIX };

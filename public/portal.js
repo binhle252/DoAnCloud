@@ -63,8 +63,23 @@
   let token = '';
   let currentUser = null;
   let currentDriver = null;
+  let driverOnTrip = false;
   let activeTab = 'book';
   let authMode = 'login';
+  let sessionVersion = 0;
+  let nextRenderId = 0;
+  const lastRender = new Map();
+
+  // Phản hồi chậm không được thay dữ liệu của phiên mới hoặc lần cập nhật mới hơn.
+  function beginRender(tab) {
+    const session = sessionVersion;
+    const id = ++nextRenderId;
+    return () => {
+      if (session !== sessionVersion || id < lastRender.get(tab)) return false;
+      lastRender.set(tab, id);
+      return true;
+    };
+  }
 
   // Giữ instance bản đồ và trạng thái UI phụ tránh bị nháy khi polling
   let driverMap = null;
@@ -89,42 +104,76 @@
     return node;
   }
 
-  async function callPortalApi(path, { method = 'GET', body } = {}) {
+  async function callPortalApi(path, { method = 'GET', body, keepalive = false } = {}) {
+    const session = sessionVersion;
     const headers = { 'content-type': 'application/json' };
     if (token) headers.authorization = 'Bearer ' + token;
 
     const res = await fetch('/api/' + path, {
       method,
       headers,
+      keepalive,
       body: body !== undefined ? JSON.stringify(body) : undefined
     });
 
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      if (res.status === 401 && token && path !== 'auth/login') {
-        saveToken('');
-        applySession(null, null);
-        openAuthModal('login');
-        const fb = getById('authFeedback');
-        if (fb) {
-          fb.textContent = 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.';
-          fb.hidden = false;
-        }
-      }
+      if (res.status === 401 && token && session === sessionVersion && path !== 'auth/login') expireSession();
       throw Object.assign(new Error(data.error || `Lỗi HTTP ${res.status}`), { status: res.status });
     }
     return data;
   }
 
+  // Mỗi trang dùng mã riêng, kể cả khi nhân đôi tab. Đóng một tab không
+  // đổi lựa chọn nhận chuyến hoặc ngắt kết nối của các tab còn lại.
+  let driverTab = null;
+
+  function sendPresence(tab, active) {
+    return callPortalApi(`drivers/${encodeURIComponent(tab.driverId)}/presence`, {
+      method: 'POST', body: { tabId: tab.id, active }, keepalive: !active
+    }).catch(() => null); // Nếu mạng mất, máy chủ sẽ tự hết hạn kết nối.
+  }
+
+  function closeDriverTab() {
+    if (!driverTab) return;
+    const tab = driverTab;
+    driverTab = null;
+    clearInterval(tab.timer);
+    sendPresence(tab, false);
+  }
+
+  function openDriverTab() {
+    if (driverTab || currentUser?.role !== 'driver' || !currentUser.driverId) return;
+    const tab = {
+      id: window.crypto?.randomUUID?.() || Date.now() + '-' + Math.random().toString(36).slice(2),
+      driverId: currentUser.driverId
+    };
+    driverTab = tab;
+    tab.timer = setInterval(() => sendPresence(tab, true), 15000);
+    sendPresence(tab, true).then(() => {
+      if (driverTab === tab) renderActiveTab();
+    });
+  }
+
   function saveToken(nextToken) {
+    closeDriverTab();
     token = nextToken || '';
     window.__cloudrideAuthToken = token;
     try {
-      if (token) localStorage.setItem(TOKEN_KEY, token);
-      else localStorage.removeItem(TOKEN_KEY);
+      // Khách, tài xế và quản trị có thể mở ba tab trong cùng trình duyệt.
+      if (token) sessionStorage.setItem(TOKEN_KEY, token);
+      else sessionStorage.removeItem(TOKEN_KEY);
     } catch {
-      // Bỏ qua nếu trình duyệt chặn localStorage
+      // Vẫn dùng được phiên trong bộ nhớ nếu trình duyệt chặn lưu trữ.
     }
+  }
+
+  function expireSession() {
+    saveToken('');
+    applySession(null, null);
+    const fb = getById('authFeedback');
+    fb.textContent = 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.';
+    fb.hidden = false;
   }
 
   // ==================== 3. PHÂN QUYỀN HIỂN THỊ TAB THEO VAI TRÒ ====================
@@ -193,9 +242,19 @@
   }
 
   function applySession(user, driver = null, { autoSwitchRoleTab = false } = {}) {
+    sessionVersion++;
+    if (user?.id !== currentUser?.id) {
+      resetDriverMapInstance();
+      placeNames.clear();
+      adminAddressQueue = Promise.resolve();
+      for (const id of ['tabHistory', 'tabDriver', 'tabAdmin']) getById(id).replaceChildren();
+      expandedRideIds.clear();
+      lastHealthSnapshot = null;
+    }
     const prevRole = currentUser?.role || null;
     currentUser = user || null;
     currentDriver = driver || null;
+    driverOnTrip = false;
     window.__cloudrideAuthUser = currentUser;
     window.__cloudrideAuthToken = token;
     if (document.body) document.body.dataset.role = currentUser?.role || '';
@@ -242,7 +301,8 @@
     }
 
     syncRoleTabVisibility({ preferredTab });
-    renderActiveTab();
+    if (currentUser?.role === 'driver') openDriverTab();
+    else renderActiveTab();
     window.dispatchEvent(
       new CustomEvent('cloudride:auth-changed', {
         detail: { user: currentUser, driver: currentDriver }
@@ -394,6 +454,49 @@
     return [cancelBtn];
   }
 
+  // Các chuyến cũ hoặc ghim chưa có địa chỉ dùng tra cứu ngược. Mỗi tọa độ
+  // dùng chung một yêu cầu kể cả khi danh sách được vẽ lại sau 3 giây.
+  const placeNames = new Map();
+  let adminAddressQueue = Promise.resolve();
+
+  function lookupPlace(point, queueForAdmin = false) {
+    const key = `${point.lat},${point.lng}`;
+    if (placeNames.has(key)) return placeNames.get(key);
+    const session = sessionVersion;
+    const fetchLabel = async () => {
+      if (session !== sessionVersion) return '';
+      const data = await callPortalApi(`places/reverse?lat=${point.lat}&lng=${point.lng}`);
+      const result = data?.results?.[0];
+      const label = typeof result?.label === 'string' ? result.label.trim() : '';
+      if (!label) return '';
+      const address = typeof result.address === 'string' ? result.address.trim() : '';
+      return { label, address, area: result.match === 'area' };
+    };
+
+    // Danh sách quản trị có thể dài hơn hàng đợi của Gateway. Mỗi lần chỉ
+    // tra một xe, không giữ các yêu cầu tìm địa chỉ của khách phía sau cả danh sách.
+    const lookup = (queueForAdmin ? adminAddressQueue.then(fetchLabel) : fetchLabel()).catch(() => '');
+    if (queueForAdmin) adminAddressQueue = lookup;
+    if (placeNames.size >= 250) placeNames.delete(placeNames.keys().next().value);
+    placeNames.set(key, lookup);
+    lookup.then(place => {
+      if (!place) setTimeout(() => {
+        if (placeNames.get(key) === lookup) placeNames.delete(key);
+      }, 60000);
+    });
+    return lookup;
+  }
+
+  function placeLine(prefix, address, point) {
+    const line = createElement('p', 'muted', prefix + (address || 'Đang tra địa chỉ…'));
+    if (address) return line;
+    lookupPlace(point).then(place => {
+      const text = place ? (place.area ? 'Khu vực lân cận: ' : 'Gần ') + place.label : 'Vị trí đã ghim trên bản đồ';
+      line.textContent = prefix + text;
+    });
+    return line;
+  }
+
   function buildRideCard(ride, { perspective, onUpdated, isOffer = false, cooldownUntilMs = 0 }) {
     const card = createElement(
       'article',
@@ -420,6 +523,7 @@
     let payText = PAYMENT_LABELS[payStatus] || payStatus;
     if (ride.payment?.method === 'demo' && payStatus === 'CAPTURED') payText = 'Đã thanh toán giả lập';
     if (ride.payment?.method === 'cash' && payStatus === 'CAPTURED') payText = 'Đã thu tiền mặt';
+    if (ride.paymentSyncPending) payText = 'Chờ đồng bộ thanh toán';
     const payPill = createElement('span', `status-pill pay-${payStatus}`, payText);
     pills.append(statusPill, payPill);
     top.append(idWrap, pills);
@@ -442,11 +546,8 @@
         '',
         `Quãng đường: ${formatKm(ride.distanceKm)} · ~${ride.durationMin || 1} phút · Giá: ${formatVnd(ride.fare)} (${methodLabel})`
       ),
-      createElement(
-        'p',
-        'muted',
-        `Điểm đón (${ride.pickup.lat.toFixed(4)}, ${ride.pickup.lng.toFixed(4)}) → Điểm đến (${ride.destination.lat.toFixed(4)}, ${ride.destination.lng.toFixed(4)})`
-      )
+      placeLine('Đón: ', ride.pickupAddress, ride.pickup),
+      placeLine('Đến: ', ride.destinationAddress, ride.destination)
     );
 
     if (ride.simulatedDriverPos && ['ASSIGNED', 'IN_PROGRESS'].includes(rideStatus)) {
@@ -529,14 +630,16 @@
   }
 
   async function retryPaymentSync(rideId, btn, onUpdated) {
+    const session = sessionVersion;
     btn.disabled = true;
     try {
       await callPortalApi(`rides/${encodeURIComponent(rideId)}/retry-payment`, {
         method: 'POST',
         body: {}
       });
-      await onUpdated();
+      if (session === sessionVersion) await onUpdated();
     } catch (err) {
+      if (session !== sessionVersion) return;
       alert(err.message);
       btn.disabled = false;
     }
@@ -545,6 +648,7 @@
   // ==================== 6. TAB LỊCH SỬ CHUYẾN ĐI VÀ GIAO DỊCH ====================
 
   async function renderHistoryTab({ silent = false } = {}) {
+    const canRender = beginRender('history');
     const panel = getById('tabHistory');
     if (!currentUser) {
       panel.replaceChildren();
@@ -572,7 +676,11 @@
         currentUser.role === 'driver' && currentUser.driverId
           ? 'rides?driverId=' + encodeURIComponent(currentUser.driverId)
           : 'rides?userId=' + encodeURIComponent(currentUser.id);
-      const rides = await callPortalApi(query);
+      const results = await callPortalApi(query);
+      if (!canRender()) return;
+      const rides = currentUser.role === 'driver'
+        ? results.filter(ride => ride.driverId === currentUser.driverId)
+        : results;
 
       const completedCount = rides.filter(ride => ride.status === 'COMPLETED').length;
       const capturedTotal = rides
@@ -622,6 +730,8 @@
     driverRideRouteLayer = null;
     driverPickupMarker = null;
     lastDriverPin = null;
+    lastDriverCoordKey = '';
+    lastDriverAddress = '';
     if (driverCooldownTimer) {
       clearInterval(driverCooldownTimer);
       driverCooldownTimer = null;
@@ -672,7 +782,13 @@
     }
   }
 
+  function canMoveDriver(driverId) {
+    return !driverOnTrip && currentDriver?.id === driverId && currentDriver.approvalStatus === 'approved';
+  }
+
   async function saveDriverLocation(driverId, lat, lng, { recenter = true } = {}) {
+    // GPS có thể trả kết quả sau khi tài xế nhận chuyến.
+    if (!canMoveDriver(driverId)) return;
     await callPortalApi(`drivers/${encodeURIComponent(driverId)}/location`, {
       method: 'PATCH',
       body: { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) }
@@ -685,19 +801,23 @@
     const key = `${lat.toFixed(4)},${lng.toFixed(4)}`;
     const addrEl = getById('driverAddressText');
     if (!addrEl) return;
-    if (key === lastDriverCoordKey && lastDriverAddress) {
-      addrEl.textContent = lastDriverAddress;
+    if (key === lastDriverCoordKey) {
+      if (lastDriverAddress) addrEl.textContent = lastDriverAddress;
       return;
     }
     lastDriverCoordKey = key;
+    lastDriverAddress = '';
+    const session = sessionVersion;
     addrEl.textContent = 'Đang xác định khu vực hiện tại…';
     callPortalApi(`places/reverse?lat=${lat}&lng=${lng}`)
       .then(data => {
+        if (session !== sessionVersion || key !== lastDriverCoordKey) return;
         const label = data?.results?.[0]?.label;
         lastDriverAddress = label ? `Vị trí hiện tại: ${label}` : 'Đã cập nhật vị trí trên bản đồ';
         if (getById('driverAddressText')) getById('driverAddressText').textContent = lastDriverAddress;
       })
       .catch(() => {
+        if (session !== sessionVersion || key !== lastDriverCoordKey) return;
         lastDriverAddress = 'Đã chọn vị trí trên bản đồ';
         if (getById('driverAddressText')) getById('driverAddressText').textContent = lastDriverAddress;
       });
@@ -707,7 +827,7 @@
     const mapBox = getById('driverMap');
     if (!mapBox || typeof L === 'undefined') return;
 
-    const canEdit = (driver.approvalStatus || 'approved') === 'approved';
+    const canEdit = () => canMoveDriver(driver.id);
     const simPos = activeRide?.simulatedDriverPos;
     const pinLat = simPos && ['ASSIGNED', 'ARRIVED', 'IN_PROGRESS'].includes(activeRide.status) ? simPos.lat : driver.lat;
     const pinLng = simPos && ['ASSIGNED', 'ARRIVED', 'IN_PROGRESS'].includes(activeRide.status) ? simPos.lng : driver.lng;
@@ -724,7 +844,7 @@
       driverMapMarker =
         typeof L.marker === 'function' && typeof L.divIcon === 'function'
           ? L.marker([pinLat, pinLng], {
-              draggable: canEdit,
+              draggable: canEdit(),
               icon: L.divIcon({
                 className: 'map-pin-wrap',
                 html: '<span class="map-pin map-pin-driver">🚕</span>',
@@ -740,19 +860,25 @@
               fillOpacity: 1
             }).addTo(driverMap);
 
-      if (driverMapMarker.on && canEdit) {
+      if (driverMapMarker.on) {
         driverMapMarker.on('dragend', () => {
+          if (!canEdit()) return;
           const pos = driverMapMarker.getLatLng();
           saveDriverLocation(driver.id, pos.lat, pos.lng).catch(err => alert(err.message));
         });
       }
 
       driverMap.on('click', e => {
-        if (!canEdit) return;
+        if (!canEdit()) return;
         saveDriverLocation(driver.id, e.latlng.lat, e.latlng.lng).catch(err => alert(err.message));
       });
     } else if (driverMapMarker && typeof driverMapMarker.setLatLng === 'function') {
       driverMapMarker.setLatLng([pinLat, pinLng]);
+    }
+
+    if (driverMapMarker?.dragging) {
+      if (canEdit()) driverMapMarker.dragging.enable();
+      else driverMapMarker.dragging.disable();
     }
 
     if (driverRideRouteLayer) {
@@ -826,23 +952,28 @@
         if (el) el.textContent = 'Trình duyệt không hỗ trợ định vị. Hãy chạm bản đồ hoặc chọn khu vực mẫu.';
         return;
       }
-      const targetId = currentUser?.driverId || 'd1';
+      const targetId = currentUser?.driverId;
+      const session = sessionVersion;
+      if (!targetId || !canMoveDriver(targetId)) return;
       locateBtn.disabled = true;
       locateBtn.textContent = 'Đang định vị…';
       navigator.geolocation.getCurrentPosition(
         async pos => {
+          if (session !== sessionVersion) return;
           try {
             await saveDriverLocation(targetId, pos.coords.latitude, pos.coords.longitude, { recenter: true });
           } catch (err) {
             alert(err.message);
           } finally {
-            locateBtn.disabled = false;
+            locateBtn.disabled = !canMoveDriver(targetId);
             locateBtn.textContent = '📍 Vị trí của tôi';
           }
         },
         () => {
-          locateBtn.disabled = false;
+          if (session !== sessionVersion) return;
+          locateBtn.disabled = !canMoveDriver(targetId);
           locateBtn.textContent = '📍 Vị trí của tôi';
+          if (locateBtn.disabled) return;
           const el = getById('driverAddressText');
           if (el) el.textContent = 'Chưa lấy được vị trí trình duyệt. Hãy chạm vào bản đồ để chọn vị trí.';
         },
@@ -896,6 +1027,7 @@
       );
       toggleBtn.type = 'button';
       toggleBtn.id = 'driverAvailabilityBtn';
+      toggleBtn.disabled = driverOnTrip;
       toggleBtn.onclick = async () => {
         toggleBtn.disabled = true;
         try {
@@ -936,7 +1068,12 @@
   function renderDriverStatusNotice(driver, approval, canOperate) {
     const noticeBox = getById('driverStatusNotice');
     noticeBox.replaceChildren();
-    if (canOperate) return;
+    if (canOperate) {
+      if (driverOnTrip) {
+        noticeBox.append(createElement('p', 'portal-notice', 'Vị trí xe đang cập nhật theo chuyến. Bạn có thể đổi vị trí hoặc tắt trực tuyến khi kết thúc chuyến.'));
+      }
+      return;
+    }
 
     const statusText = APPROVAL_LABELS[approval] || approval;
     const reasonText = driver.note ? ` Lý do: ${driver.note}.` : '';
@@ -977,42 +1114,45 @@
   }
 
   async function renderDriverTab({ silent = false, recenter = false } = {}) {
+    const canRender = beginRender('driver');
     const panel = getById('tabDriver');
-    if (!currentUser || !['driver', 'admin'].includes(currentUser.role)) {
+    if (currentUser?.role !== 'driver' || !currentUser.driverId) {
       resetDriverMapInstance();
       panel.replaceChildren();
       return;
     }
 
     ensureDriverShell();
-    const targetDriverId = currentUser.driverId || 'd1';
+    const targetDriverId = currentUser.driverId;
 
     try {
       const [driver, rides] = await Promise.all([
         callPortalApi('drivers/' + encodeURIComponent(targetDriverId)),
         callPortalApi('rides?driverId=' + encodeURIComponent(targetDriverId))
       ]);
+      if (!canRender()) return;
       currentDriver = driver;
       const approval = driver.approvalStatus || 'approved';
       const canOperate = approval === 'approved';
       const isOnline = canOperate && Boolean(driver.isOnline);
+      const myRides = rides.filter(r => r.driverId === driver.id);
+      const runningRide = myRides.find(r => ['ASSIGNED', 'ARRIVED', 'IN_PROGRESS'].includes(r.status));
+      driverOnTrip = Boolean(runningRide);
 
       renderDriverHeroCard(driver, approval, canOperate, isOnline);
 
       const locateBtn = getById('driverLocateBtn');
       if (locateBtn && locateBtn.textContent !== 'Đang định vị…') {
-        locateBtn.disabled = !canOperate;
+        locateBtn.disabled = !canMoveDriver(driver.id);
       }
 
-      renderDriverPresetButtons(driver, canOperate);
+      renderDriverPresetButtons(driver, canMoveDriver(driver.id));
       renderDriverStatusNotice(driver, approval, canOperate);
 
       // 3. Phân tách Chuyến đi đang mở gần bạn (ai nhận trước được trước) và Chuyến đã gán
       const cooldownUntilMs = Date.parse(driver.locationCooldownUntil || '') || 0;
       const rejectedByMe = ride => Array.isArray(ride.rejectedDriverIds) && ride.rejectedDriverIds.includes(driver.id);
-      const offers = rides.filter(r => r.status === 'SEARCHING' && !rejectedByMe(r));
-      const myRides = rides.filter(r => r.driverId === driver.id);
-      const runningRide = myRides.find(r => ['ASSIGNED', 'ARRIVED', 'IN_PROGRESS'].includes(r.status));
+      const offers = isOnline && !driverOnTrip ? rides.filter(r => r.status === 'SEARCHING' && !rejectedByMe(r)) : [];
 
       const offersBox = getById('driverOffersBox');
       if (offers.length) {
@@ -1042,10 +1182,15 @@
       }
 
       // 4. Giữ nguyên instance bản đồ Tài xế, chỉ cập nhật ghim và địa chỉ
-      updateDriverAddressText(driver.lat, driver.lng);
+      if (driverOnTrip) {
+        lastDriverCoordKey = '';
+        getById('driverAddressText').textContent = 'Đang hiển thị vị trí mô phỏng theo hành trình.';
+      } else {
+        updateDriverAddressText(driver.lat, driver.lng);
+      }
       initOrUpdateDriverMap(driver, runningRide || offers[0] || null, { recenter });
     } catch (err) {
-      if (!silent) {
+      if (!silent && canRender()) {
         const ridesBox = getById('driverRidesBox');
         if (ridesBox) ridesBox.replaceChildren(createElement('p', 'feedback-error', err.message));
       }
@@ -1077,6 +1222,7 @@
 
   async function fetchAdminHealthIfDue(force = false) {
     const now = Date.now();
+    const session = sessionVersion;
     if (!force && lastHealthSnapshot && now - lastHealthFetchedAt < 9500) {
       return lastHealthSnapshot;
     }
@@ -1084,11 +1230,13 @@
       const headers = token ? { authorization: 'Bearer ' + token } : {};
       const res = await fetch('/api/health', { headers });
       const data = await res.json();
+      if (session !== sessionVersion || now < lastHealthFetchedAt) return lastHealthSnapshot;
       lastHealthSnapshot = data;
       lastHealthFetchedAt = now;
       return data;
     } catch {
-      return lastHealthSnapshot;
+      if (session === sessionVersion && now >= lastHealthFetchedAt) lastHealthSnapshot = null;
+      return null;
     }
   }
 
@@ -1135,9 +1283,13 @@
   }
 
   function buildAdminEventLogSection(rides) {
+    // Ghim các giao dịch chờ đồng bộ lên đầu, mỗi chuyến chỉ xuất hiện một lần.
+    const pending = rides.filter(r => r.paymentSyncPending);
+    const recent = rides.slice(0, 15).filter(r => !r.paymentSyncPending);
+    const visible = [...pending, ...recent];
     const logSection = createElement('div', 'card portal-subcard');
     logSection.append(
-      createElement('h3', '', `Nhật ký luồng sự kiện chuyến đi (${rides.length} chuyến gần nhất)`),
+      createElement('h3', '', `Nhật ký luồng sự kiện chuyến đi (${visible.length} chuyến)`),
       createElement('p', 'muted', 'Mỗi bước gọi từ Ride → User / Driver / Payment / OSRM đều được ghi lại kèm x-request-id và độ trễ thật.')
     );
 
@@ -1148,7 +1300,7 @@
       return logSection;
     }
 
-    for (const r of rides.slice(0, 15)) {
+    for (const r of visible) {
       const rCard = createElement('div', 'card health-card');
       const rTop = createElement('div', 'portal-ride-top');
       const rTitle = createElement('div', '');
@@ -1164,7 +1316,7 @@
         createElement(
           'span',
           `status-pill pay-${r.payment?.status || 'PENDING'}`,
-          PAYMENT_LABELS[r.payment?.status || 'PENDING']
+          r.paymentSyncPending ? 'Chờ đồng bộ thanh toán' : PAYMENT_LABELS[r.payment?.status || 'PENDING']
         )
       );
       rTop.append(rTitle, rPills);
@@ -1189,7 +1341,9 @@
       if (r.paymentSyncPending) {
         const syncBtn = createElement('button', 'primary compact-btn', 'Đồng bộ thanh toán treo');
         syncBtn.type = 'button';
-        syncBtn.onclick = () => retryPaymentSync(r.id, syncBtn, () => renderAdminTab({ forceHealth: true }));
+        syncBtn.onclick = () => retryPaymentSync(r.id, syncBtn, () =>
+          renderAdminTab({ forceHealth: true, syncedCode: shortCode })
+        );
         btns.append(syncBtn);
       }
 
@@ -1201,7 +1355,33 @@
     return logSection;
   }
 
-  function buildAdminDriversSection(drivers) {
+  function buildAdminDriverLocation(driver, tripPosition) {
+    const location = createElement('div', 'admin-driver-location');
+    const label = createElement('span');
+    const point = tripPosition || driver;
+    const title = tripPosition ? 'Vị trí mô phỏng' : driver.isOnline ? 'Vị trí hiện tại' : 'Vị trí đã lưu';
+    location.append(createElement('strong', '', title), label);
+    if (!isValidPoint(point)) {
+      label.textContent = 'Chưa có vị trí';
+      return location;
+    }
+
+    const { lat, lng } = point;
+    const coords = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+    label.textContent = 'Đang tra địa chỉ…';
+    lookupPlace(point, true).then(place => {
+      label.textContent = place?.address || place?.label || coords;
+    });
+    return location;
+  }
+
+  function buildAdminDriversSection(drivers, rides = []) {
+    const tripPositions = new Map();
+    for (const ride of rides) {
+      if (['ASSIGNED', 'ARRIVED', 'IN_PROGRESS'].includes(ride.status) && isValidPoint(ride.simulatedDriverPos)) {
+        tripPositions.set(ride.driverId, ride.simulatedDriverPos);
+      }
+    }
     const countByStatus = targetStatus =>
       drivers.filter(driver => (driver.approvalStatus || 'approved') === targetStatus).length;
 
@@ -1236,8 +1416,7 @@
       );
       top.append(title, pills);
 
-      const coords = createElement('p', 'muted', `Vị trí gần nhất: ${driver.lat.toFixed(5)}, ${driver.lng.toFixed(5)}`);
-      const actions = createElement('div', 'portal-card-actions');
+      const actions = createElement('div', 'portal-card-actions admin-driver-actions');
       if (status !== 'approved') {
         const approveBtn = createElement(
           'button',
@@ -1265,7 +1444,7 @@
         actions.append(lockBtn);
       }
 
-      card.append(top, coords);
+      card.append(top, buildAdminDriverLocation(driver, tripPositions.get(driver.id)));
       if (driver.note) card.append(createElement('p', 'portal-notice', `Ghi chú: ${driver.note}`));
       card.append(actions);
       driverList.append(card);
@@ -1274,7 +1453,8 @@
     return [stats, driverList];
   }
 
-  async function renderAdminTab({ silent = false, forceHealth = false } = {}) {
+  async function renderAdminTab({ silent = false, forceHealth = false, syncedCode = '' } = {}) {
+    const canRender = beginRender('admin');
     const panel = getById('tabAdmin');
     if (!currentUser || currentUser.role !== 'admin') {
       panel.replaceChildren();
@@ -1299,20 +1479,31 @@
     }
 
     try {
-      const [health, drivers, rides] = await Promise.all([
+      // Một dịch vụ ngừng vẫn cần hiển thị health và những phần còn hoạt động.
+      const [health, drivers, rides] = await Promise.allSettled([
         fetchAdminHealthIfDue(forceHealth || !silent),
         callPortalApi('drivers?includeAll=1'),
         callPortalApi('admin/rides')
       ]);
 
-      const healthSection = buildAdminHealthSection(health);
-      const logSection = buildAdminEventLogSection(rides);
-      const [stats, driverList] = buildAdminDriversSection(drivers);
-
-      wrap.replaceChildren(head, healthSection, logSection, stats, driverList);
+      if (!canRender()) return;
+      const healthSection = buildAdminHealthSection(health.value);
+      const logSection = rides.status === 'fulfilled'
+        ? buildAdminEventLogSection(rides.value)
+        : createElement('p', 'feedback-error', 'Chưa tải được nhật ký chuyến đi.');
+      const driverSections = drivers.status === 'fulfilled'
+        ? buildAdminDriversSection(drivers.value, rides.value)
+        : [createElement('p', 'feedback-error', 'Chưa tải được danh sách tài xế.')];
+      wrap.replaceChildren(head, healthSection);
+      if (syncedCode) {
+        const notice = createElement('p', 'portal-notice', `Đã đồng bộ thanh toán chuyến #${syncedCode}.`);
+        notice.setAttribute('role', 'status');
+        wrap.append(notice);
+      }
+      wrap.append(logSection, ...driverSections);
       panel.replaceChildren(wrap);
     } catch (err) {
-      if (!silent) {
+      if (!silent && canRender()) {
         wrap.replaceChildren(head, createElement('p', 'feedback-error', err.message));
         panel.replaceChildren(wrap);
       }
@@ -1365,6 +1556,12 @@
   }
 
   function initPortal() {
+    window.addEventListener('cloudride:session-expired', expireSession);
+    window.addEventListener('pagehide', closeDriverTab);
+    window.addEventListener('pageshow', openDriverTab);
+    window.addEventListener('online', () => {
+      if (driverTab) sendPresence(driverTab, true);
+    });
     getById('authTrigger').onclick = () => openAuthModal('login');
     getById('authClose').onclick = closeAuthModal;
 
@@ -1396,7 +1593,6 @@
     getById('authRole').onchange = toggleDriverFields;
     getById('logoutBtn').onclick = () => {
       saveToken('');
-      resetDriverMapInstance();
       applySession(null, null, { autoSwitchRoleTab: true });
     };
 
@@ -1456,18 +1652,30 @@
 
     syncRoleTabVisibility();
 
+    // Không khôi phục token dùng chung do phiên bản cũ lưu trên máy.
+    try { localStorage.removeItem(TOKEN_KEY); } catch {}
     try {
-      token = localStorage.getItem(TOKEN_KEY) || '';
+      token = sessionStorage.getItem(TOKEN_KEY) || '';
     } catch {
       token = '';
     }
     window.__cloudrideAuthToken = token;
     if (token) {
+      const session = sessionVersion;
       callPortalApi('auth/me')
-        .then(data => applySession(data.user, data.driver || null, { autoSwitchRoleTab: true }))
-        .catch(() => {
-          saveToken('');
+        .then(data => {
+          if (session === sessionVersion) applySession(data.user, data.driver || null, { autoSwitchRoleTab: true });
+        })
+        .catch(error => {
+          if (session !== sessionVersion) return;
+          if (error.status === 403 || error.status === 404) return expireSession();
+          // Mất mạng hoặc dịch vụ User tạm ngừng: giữ phiên cho lần tải lại,
+          // nhưng chưa cho phép xem dữ liệu khi chưa xác minh được tài khoản.
+          token = '';
           applySession(null, null, { autoSwitchRoleTab: true });
+          const fb = getById('authFeedback');
+          fb.textContent = 'Chưa xác minh được phiên. Hãy tải lại trang để thử lại hoặc đăng nhập mới.';
+          fb.hidden = false;
         });
     } else {
       applySession(null, null, { autoSwitchRoleTab: true });
